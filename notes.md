@@ -134,8 +134,16 @@ The 0.1.0 bundle's plan (historical; the SDK package has no plan — see
   one; `e remove <type>`/`hostile` and `e entityData`/`find` are implemented
   (slice 3, over `entity_tick_pre`'s tracked ids).
 - `blockentity *`: no block-entity enumeration/removal API.
-- `i *` (inventory read/remove/open), `memoryCheck`, `chunks *`: no APIs
-  (other-player inventories, heap sampling, chunk/ticket enumeration).
+- `i *` (inventory read/remove/open), `memoryCheck`: no APIs
+  (other-player inventories, heap sampling).
+- `chunks byLocation` is implemented as the recorded substitute below
+  (0.2.3, tracked `chunk_load`/`chunk_unload`, nearest-first); the upstream
+  status-word filter (`byLocation <loc>`), the plain `cu chunks` counts and
+  `chunks byTicket` are **not** implemented — the tracked events carry no
+  chunk status or ticket. A live form exists at this pin
+  (`LevelRef::loaded_chunks`, `ChunkRef::full_status`, `ChunkRef::tickets`)
+  and is the next-slice candidate; `byTicket` stays separately gated until
+  its ticket-name mapping is proved.
 - `tp <player>` / offline playerdata: no playerdata load/save API. Only the
   calling player can be teleported.
 - `unstuck <name>` / overworld spawn: no shared-spawn API; the port's safe-spot
@@ -662,3 +670,132 @@ The End at a known chunk, `ctl chat "/cu chunks bylocation"`, parse the
 reply and assert the chunk containing the player is listed (and first, by
 distance); a far unloaded chunk must not appear; `SELFTEST=1` inverts the
 first-entry expectation and must FAIL with EXIT:1.
+
+## Chunks byLocation (0.2.3, 2026-12-15)
+
+Gate log: `ports/_shared/evidence/crashutilities-chunksbylocation/gate.log`
+(copy in `ports/_shared/evidence/crashutilities/repin-7ec3f5b/gate.log`).
+
+Upstream semantics (9.0.4 @ `8ac8a963`): `LoadedChunksCommand.java:22-33`
+registers `chunks [dim]`, `chunks byLocation <loc>`, `chunks byTicket <tic>`;
+scope is the named dimension or **all** levels
+(`WorldUtils.java:42-56`). `LoadedChunkData.java:49-113` classifies each chunk
+holder by location type (`PRIMED`, the LevelChunk full-status string, or
+`FULL`/`PARTIALLYGENERATED`) and by ticket type. `byLocation` replies
+`Chunks with LocationType <word>` then one clickable `ChunkPos` line per match
+(`:125-139`, HashSet order — no distance ordering); `byTicket` replies
+`Chunks with <word> Ticket` (`:141-146`). Plain `chunks` prints per-type counts
+(`:115-123`).
+
+Pin surface at `7ec3f5b`: `chunk_load` v1 listen (server) carries
+`dimension: &str`, `chunk: [i32; 2]`, `new: bool`; `chunk_unload` carries
+`dimension` + `chunk` (`ChunkLoadEvent`/`ChunkUnloadEvent`; hook docs in the
+SDK's `hooks/chunk_load.rs`/`chunk_unload.rs`). No status word and no ticket
+ride on either event. The doc's caveat that spawn chunks load **before**
+`server_started` is load-bearing: the chunk table is reset in
+`server_about_to_start`, `level_unload` (per dimension) and `world_lifecycle`
+close/open-failed, but deliberately **not** at `server_started`. Also present
+but unused this slice: `LevelRef::loaded_chunks`, `ChunkRef::full_status`
+(`FullChunkStatus`), `ChunkRef::tickets`.
+
+Implemented (recorded deviation from upstream, the campaign's substitute
+shape): `cu chunks bylocation` (both roots, level 2, lowercase literal like
+`callitemclear`) lists the invocation dimension's tracked loaded chunks
+nearest-first — header `Chunks in <dimension>: <total> loaded, showing nearest
+<n>`, then `<x>, <z>` lines, capped at the nearest 64 — in one joined reply
+message. Tracking mirrors the entity table: `chunk_load` marks,
+`chunk_unload` prunes, per dimension, in the pure `runtime::ChunkTable`
+(`src/runtime.rs` sha256 `6ab49aead13cffa6fe1b0bd81fb339b7e59a768ecb415ea6069b10a9538b18f7`).
+The reply is computed at the next server tick via a queued `Pending` (the
+`unstuck` pattern: positions read at tick time). `byLocation <loc>`, plain
+`chunks` counts and `byTicket` stay unimplemented (`Action::Usage` for any
+other `chunks` form reaching the handler; the dispatcher never routes
+`byticket` at all).
+
+### Harness findings this slice (measured, kept)
+
+- `ctl messages` returns chat **newest-first**: the first `Chunks in` header
+  block in the captured text is the latest reply. Absence assertions must run
+  on that first block, not the whole window (earlier replies sit behind it).
+- A 65-line per-line feedback burst once presented as header-only under the
+  old chronological parse; the reply is now one joined multiline message
+  (`runtime::chunks_reply`), which parses correctly under either order.
+- HELP grew to 11 lines, pushing `Crash Utilities:` out of a newest-10 capture
+  in the counterfactual leg; that capture is now newest-30 (assertion text
+  unchanged).
+
+### Ladder (forwarded first, `BUILD_LOCAL` unset)
+
+| step | result | log (`repin-7ec3f5b/`) |
+|---|---|---|
+| unit | **39 passed**, 0 failed (33 baseline intact + 6 chunk) | `sdk-test.log` (red: `sdk-test-red{,2}.log` in chunksbylocation evidence) |
+| clippy | exit 0, 0 warnings | `sdk-clippy.log` |
+| fmt | `cargo fmt -- --check` exit 0 | `sdk-fmt.log` |
+| build x2 | byte-identical, cmp clean | `sdk-build1.log`, `sdk-build2.log` |
+| check | 0.2.3 `native-1/7ec3f5b.../e59da909...`, exit 0 | `sdk-check.log` |
+| fits | `7ec3f5b  made for`, exit 0 | `sdk-fits.log` |
+| verify-sdk-package | 1/1 verified, exit 0 | `verify-sdk-package-final.log` |
+
+Launcher: forwarded attempts EXIT:7 (remote Nightly not 7ec3f5b, no MC
+install; `launcher-build-forwarded.log`); scoped-local pin-built override
+built `native-7ec3f5b-569672f18059` with crashutilities 0.2.3
+(`launcher-build-local.log`). Local queue was saturated (5/5, 16-18 waiting)
+at every scoped-local choice.
+
+Package: **0.2.3, 37,582 B, sha256
+`e6eb3eecc5d9b0e8e2235e5768b37b4824fd394a53ee8fb9bf4ec72c70bb3ca5`**, 9 entries
+(after: 0.2.2 was 34,110 B `b5ed713c...d556` at the same pin).
+Registry: `0.2.3` verified unused on main (GitLab API read in gate log
+addendum: main still lists only 0.2.1 there; 0.2.2 rides its retained MR).
+
+### In-game proof on the new bytes (full scenario, same run)
+
+- **Default** (`e2e-default.log`): PASS + EXIT:0 — pre-existing legs exact
+  (entitydata/find/remove on the named sheep; callitemclear countdown 5→0,
+  cow and Nether controls kept; `Unknown dimension nowhere` refusal unmoved;
+  tp to the_nether `10.0 70.0 10.0`; unstuck `10 72 10`), plus chunks:
+  End header `Chunks in minecraft:the_end: 841 loaded, showing nearest 64`,
+  first `0, 0` (then `-1, 0`, `0, -1`), far chunk `500, 500` absent; Nether
+  first `0, 0`; after a 100-chunk hop (player confirmed at block
+  `1600.3, 1600.3`) first `100, 100` with `0, 0` absent from the latest reply
+  block; back in the End first `0, 0` with the Nether-only `100, 100` absent
+  (per-dimension isolation). CONTROL_GAME differential in the same log:
+  callitemclear 5→5 and no `Chunks in` reply without the package.
+  Attempt logs kept: `e2e-default-attempt{1..5}-*.log` (parse/window/settle
+  diagnoses above; assertions never weakened).
+- **COUNTERFACTUAL=1**: COUNTERFACTUAL PASS + EXIT:0 (help window attempt1
+  kept). **SELFTEST=1**: FAIL + EXIT:1 — `chunks first chunk: expected 999, 999,
+  observed '0, 0' (header: Chunks in minecraft:the_end: 841 loaded, showing
+  nearest 64)`.
+- Vision: no screenshot claimed (headless scenario).
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-review
+
+### Changelog 0.2.3
+
+Adds /cu chunks bylocation (both roots, level 2): lists the loaded chunks of
+your level nearest-first from chunk_load/chunk_unload tracking, so the chunk
+you stand in is first and unloaded chunks are gone. Upstream's status-word
+filter, the plain chunks counts and byTicket are not implemented (the tracked
+events carry no chunk status or ticket); a live loaded_chunks/full_status/
+tickets form is recorded as the next candidate. All previous commands
+(entity remove/entityData/find, callItemClear, tp, unstuck, help) unchanged
+and re-proven in game on the new bytes.
+
+## Next slice
+
+Faithful chunks forms via live enumeration — gate the `LevelRef::loaded_chunks`
++ `ChunkRef::full_status`/`ChunkRef::tickets` mapping first (log the exact
+`FullChunkStatus` variant names and `ChunkTicket.kind` strings at the pin
+against upstream's location-type words: `PRIMED`, `FULL`,
+`PARTIALLYGENERATED`, full-status strings, `LoadedChunkData.java:59-89`, and
+ticket type names `:94-109`). If a name mapping is honest, implement
+`cu chunks bylocation <loc>` (status filter, upstream header form) and treat
+`byTicket` as its own gated step; in-game assertion: from a known chunk,
+`ctl chat "/cu chunks bylocation FULL"` (or the measured status word for a
+ticking chunk) returns the header plus that chunk's exact `x, z` line and no
+line for a chunk known to be in another status, with SELFTEST=1 inverting the
+expected word to FAIL EXIT:1 naming the observed header. If the mapping is
+not honest, close as `blocked(fullstatus-name-mapping)` with the measured
+variant list. Why it fits: server-only/logic tier, same command family, and
+it retires the substitute's deviation with data already at the pin.

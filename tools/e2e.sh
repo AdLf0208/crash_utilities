@@ -25,6 +25,12 @@
 # the rest and fail here. CONTROL_GAME proves the countdown is the package's and
 # not the game's own behaviour.
 #
+# Chunks legs (0.2.3): `cu chunks bylocation` must list the caller's chunk
+# first in the End (far chunk 500, 500 omitted), then in the Nether, then
+# after a 100-chunk hop in the Nether (first 100, 100; 0, 0 gone), and back
+# in the End (first 0, 0; the Nether-only 100, 100 absent). SELFTEST=1
+# inverts the first End expectation and must fail there, naming the reply.
+#
 # The SDK package is one flat `.hmod` (code and, here, no content), so the game
 # must be built **by the launcher** with this package installed — there is no
 # `--dev-mod` folder and no staging build any more:
@@ -193,7 +199,7 @@ if [ "$COUNTERFACTUAL" = 1 ]; then
     cows_after=$(cows)
     sheep_after=$(sheep)
     echo "End items after cu help: $after (cow: $cows_after, sheep: $sheep_after)"
-    ctl messages 10 | jq -r '.chat[]' | grep -q "Crash Utilities:" \
+    ctl messages 30 | jq -r '.chat[]' | grep -q "Crash Utilities:" \
         || fail "cu help produced no help text"
     [ "$after" -eq 5 ] || fail "items vanished without the clear command"
     [ "$cows_after" -eq 1 ] || fail "the cow vanished without a remove command"
@@ -235,6 +241,31 @@ echo "after remove: sheep $sheep_after, cow $cows_after, items $before_clear"
 [ "$sheep_after" -eq 0 ] || fail "$sheep_after sheep remain after cu e remove sheep"
 [ "$cows_after" -eq 1 ] || fail "the cow control was removed with the sheep"
 [ "$before_clear" -eq 5 ] || fail "cu e remove sheep touched the item drops"
+
+echo "== cu chunks bylocation (player chunk first, far chunk omitted) =="
+say "cu chunks bylocation"
+ctl wait 60
+msgs=$(ctl messages 100 | jq -r '.chat[]')
+# `ctl messages` returns newest first (measured: headers arrive newest-to-oldest),
+# so the latest chunks reply is the FIRST header block in the window; earlier
+# replies (one multiline entry each) may still sit behind it in the window.
+block=$(echo "$msgs" | awk '/^Chunks in /{if(found) exit; found=1} found{print}')
+echo "$msgs" | grep -A3 '^Chunks in ' | head -n 5
+echo "$msgs" | grep -Eq '^Chunks in minecraft:the_end: [0-9]+ loaded, showing nearest [0-9]+$' \
+    || fail "missing the chunks header (reply: $(echo "$msgs" | grep -i chunk | head -n 3 | tr '\n' '|'))"
+header_line=$(echo "$msgs" | grep -E '^Chunks in ' | tail -n 1)
+first_chunk=$(echo "$block" | awk 'NR>1 && /^-?[0-9]+, -?[0-9]+$/{print; exit}')
+# SELFTEST inverts the first-chunk expectation: the run must fail here,
+# naming the observed reply, before the item-clear selftest below.
+if [ "$SELFTEST" = 1 ]; then EXPECT_FIRST="999, 999"; else EXPECT_FIRST="0, 0"; fi
+echo "chunks header: $header_line"
+echo "chunks first: ${first_chunk:-<none>} (expected $EXPECT_FIRST)"
+[ "$first_chunk" = "$EXPECT_FIRST" ] \
+    || fail "chunks first chunk: expected $EXPECT_FIRST, observed '${first_chunk:-<none>}' (header: $header_line)"
+if echo "$block" | grep -qx '500, 500'; then
+    fail "the far unloaded chunk 500, 500 was listed"
+fi
+echo "chunks far chunk 500, 500 absent as required"
 
 echo "== cu callitemclear (configured two-second countdown) =="
 say "cu callitemclear"
@@ -313,6 +344,71 @@ echo "$msgs" | grep -q "Sent Player .* to a safe spot at 10 72 10" \
 awk -v y="$y" 'BEGIN { exit !(y >= 71.5 && y <= 73.5) }' \
     || fail "unstuck left the player at y=$y instead of the safe spot y=72"
 
+echo "== cu chunks bylocation per-dimension + prune after travel =="
+# Still in the Nether after unstuck, at 10.5 72 10.5 (chunk 0, 0).
+say "cu chunks bylocation"
+ctl wait 60
+msgs=$(ctl messages 100 | jq -r '.chat[]')
+# `ctl messages` returns newest first (measured: headers arrive newest-to-oldest),
+# so the latest chunks reply is the FIRST header block in the window; earlier
+# replies (one multiline entry each) may still sit behind it in the window.
+block=$(echo "$msgs" | awk '/^Chunks in /{if(found) exit; found=1} found{print}')
+echo "$msgs" | grep -Eq '^Chunks in minecraft:the_nether: [0-9]+ loaded, showing nearest [0-9]+$' \
+    || fail "missing the nether chunks header"
+first_chunk=$(echo "$block" | awk 'NR>1 && /^-?[0-9]+, -?[0-9]+$/{print; exit}')
+echo "nether chunks first: ${first_chunk:-<none>}"
+[ "$first_chunk" = "0, 0" ] || fail "nether chunks first: expected 0, 0, observed '${first_chunk:-<none>}'"
+# Travel ~100 chunks away in the same dimension: the old chunk must leave
+# the reply (chunk_unload prune; the nearest-64 cap alone cannot keep a
+# 100-chunk hop at the front, and the unit tests pin the prune rule itself).
+ctl command "execute in minecraft:the_nether run tp @s 1600 100 1600"
+ctl wait 300
+tx=$(coord 0); tz=$(coord 2)
+echo "position after travel tp: $tx $tz"
+awk -v x="$tx" -v z="$tz" 'BEGIN { exit !((x >= 1600 && x < 1616) && (z >= 1600 && z < 1616)) }' \
+    || fail "travel tp did not land in chunk 100, 100 (at $tx $tz)"
+say "cu chunks bylocation"
+ctl wait 60
+msgs=$(ctl messages 100 | jq -r '.chat[]')
+# `ctl messages` returns newest first (measured: headers arrive newest-to-oldest),
+# so the latest chunks reply is the FIRST header block in the window; earlier
+# replies (one multiline entry each) may still sit behind it in the window.
+block=$(echo "$msgs" | awk '/^Chunks in /{if(found) exit; found=1} found{print}')
+echo "$msgs" | grep -Eq '^Chunks in minecraft:the_nether: [0-9]+ loaded, showing nearest [0-9]+$' \
+    || fail "missing the nether chunks header after travel"
+first_chunk=$(echo "$block" | awk 'NR>1 && /^-?[0-9]+, -?[0-9]+$/{print; exit}')
+echo "nether chunks first after travel: ${first_chunk:-<none>}"
+echo "$msgs" | grep '^Chunks in ' | sed 's/^/all-headers: /'
+echo "$block" | head -n 4
+[ "$first_chunk" = "100, 100" ] \
+    || fail "nether chunks first after travel: expected 100, 100, observed '${first_chunk:-<none>}'"
+if echo "$block" | grep -qx '0, 0'; then
+    fail "the chunk 0, 0 still listed after travelling 100 chunks away"
+fi
+echo "chunk 0, 0 absent after travel as required"
+# Back in The End the list is the End's own set (per-dimension isolation):
+# the Nether-only far chunk must not appear, and 0, 0 is in charge again.
+ctl command "execute in minecraft:the_end run tp @s 0.5 64 0.5"
+ctl wait 60
+say "cu chunks bylocation"
+ctl wait 60
+msgs=$(ctl messages 100 | jq -r '.chat[]')
+# `ctl messages` returns newest first (measured: headers arrive newest-to-oldest),
+# so the latest chunks reply is the FIRST header block in the window; earlier
+# replies (one multiline entry each) may still sit behind it in the window.
+block=$(echo "$msgs" | awk '/^Chunks in /{if(found) exit; found=1} found{print}')
+echo "$msgs" | grep -A3 '^Chunks in ' | head -n 5
+echo "$msgs" | grep -Eq '^Chunks in minecraft:the_end: [0-9]+ loaded, showing nearest [0-9]+$' \
+    || fail "missing the end chunks header after returning"
+first_chunk=$(echo "$block" | awk 'NR>1 && /^-?[0-9]+, -?[0-9]+$/{print; exit}')
+echo "end chunks first after return: ${first_chunk:-<none>}"
+[ "$first_chunk" = "0, 0" ] \
+    || fail "end chunks first after return: expected 0, 0, observed '${first_chunk:-<none>}'"
+if echo "$block" | grep -qx '100, 100'; then
+    fail "the nether-only chunk 100, 100 listed in the end"
+fi
+echo "nether-only chunk 100, 100 absent in the end as required"
+
 echo "== table =="
 printf 'phase               | End items | Nether items | dimension        | position\n'
 printf 'before clear        | %9s | %12s | %-16s | 0.5 64 0.5\n' "$before" "3" "minecraft:the_end"
@@ -347,8 +443,15 @@ if [ -n "$CONTROL_GAME" ]; then
     if ctl messages 20 | jq -r '.chat[]' | grep -q "Crash Utilities:"; then
         fail "the help text answered on a game without the package"
     fi
+    say "cu chunks bylocation"
+    ctl wait 40
+    if ctl messages 100 | jq -r '.chat[]' | grep -q "^Chunks in "; then
+        fail "the chunks list answered on a game without the package"
+    fi
+    echo "control chunks: no chunks reply without the package"
 fi
 
 echo "PASS: callitemclear cleared the End drops after the countdown (cow and Nether control kept), \
 cu e entitydata/find/remove worked on the named sheep (cow kept), tp refused an unknown dimension \
-and landed in the Nether, and unstuck lifted the buried player"
+and landed in the Nether, unstuck lifted the buried player, and chunks bylocation listed the \
+caller's chunk first per dimension and dropped it after travel"

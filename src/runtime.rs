@@ -34,6 +34,9 @@ pub enum Action<'a> {
         needle: &'a str,
     },
     Help,
+    /// `/cu chunks bylocation`: the invocation dimension's tracked loaded
+    /// chunks, nearest first (see [`ChunkTable`]).
+    ChunksByLocation,
     /// `callItemClear` (and the lowercase spelling the pin's command tree
     /// accepts as a literal).
     CallItemClear,
@@ -66,6 +69,14 @@ pub const TP_USAGE: &str = "usage: /cu tp <overworld|the_nether|the_end> <x> <y>
 /// Usage line for a malformed `/cu e …`.
 pub const ENTITY_USAGE: &str =
     "usage: /cu e remove <type|hostile> | /cu e entityData <type> | /cu e find <name>";
+
+/// Usage line for a malformed `/cu chunks …`. The status-word form
+/// (`bylocation <loc>`) and `byticket` are not implemented: the tracked
+/// events carry no chunk status or ticket (see `ChunkTable`).
+pub const CHUNKS_USAGE: &str = "usage: /cu chunks bylocation";
+
+/// How many nearest chunks `/cu chunks bylocation` prints at most.
+pub const CHUNK_LIST_LIMIT: usize = 64;
 
 /// The canonical id of a dimension word, with or without `minecraft:`.
 pub fn dimension_id(word: &str) -> Option<&'static str> {
@@ -120,6 +131,15 @@ pub fn parse(line: &str) -> Action<'_> {
                 None => Action::Usage(ENTITY_USAGE),
             };
         }
+    }
+    if rest[0] == "chunks" {
+        // The tree's literal is lowercase; both spellings reach the handler
+        // (the `callItemClear` precedent). Any other `chunks` form keeps the
+        // usage line: the status filter and `byticket` stay gated.
+        if rest.len() == 2 && matches!(rest[1], "bylocation" | "byLocation") {
+            return Action::ChunksByLocation;
+        }
+        return Action::Usage(CHUNKS_USAGE);
     }
     if rest[0] == "tp" {
         return parse_tp(rest);
@@ -189,18 +209,121 @@ fn parse_tp<'a>(rest: &[&'a str]) -> Action<'a> {
 
 /// Help lines for the commands this slice actually implements (upstream's own
 /// list is stale and advertises commands that are not ported).
-pub const HELP: [&str; 10] = [
+pub const HELP: [&str; 11] = [
     "Crash Utilities:",
     "  /cu e remove items - remove every item entity in your level",
     "  /cu e remove <type|hostile> - remove every entity of that kind",
     "  /cu e entityData <type> - print each matching entity's saved NBT",
     "  /cu e find <name> - list entities whose custom name holds <name>",
+    "  /cu chunks bylocation - list loaded chunks in your level, nearest first",
     "  /cu callItemClear - count items and clear them after the configured countdown",
     "  /cu tp <overworld|the_nether|the_end> <x> <y> <z> - teleport yourself",
     "  /cu unstuck - move yourself to the highest safe spot in your column",
     "  /cu help - this message",
     "  (aliases: /crashutilities, /cu entities, /cu entity)",
 ];
+
+/// The loaded chunks the glue has seen come and go, per dimension.
+///
+/// Fed by `chunk_load`/`chunk_unload` (dimension + `[x, z]` in chunks); the
+/// events carry no chunk status or ticket, so upstream's status-word filter
+/// (`byLocation <loc>`, `LoadedChunkData.java:125-139`) cannot be driven from
+/// them. The port's recorded substitute lists the tracked set nearest-first.
+#[derive(Clone, Debug, Default)]
+pub struct ChunkTable {
+    by_dimension: std::collections::BTreeMap<String, std::collections::BTreeSet<(i32, i32)>>,
+}
+
+impl ChunkTable {
+    /// An empty table.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Remember `chunk` of `dimension` as loaded (a repeat load is a no-op).
+    pub fn mark_loaded(&mut self, dimension: &str, chunk: [i32; 2]) {
+        self.by_dimension
+            .entry(dimension.to_owned())
+            .or_default()
+            .insert((chunk[0], chunk[1]));
+    }
+
+    /// Forget `chunk` of `dimension` (it unloaded); absent entries are a no-op.
+    pub fn mark_unloaded(&mut self, dimension: &str, chunk: [i32; 2]) {
+        let Some(chunks) = self.by_dimension.get_mut(dimension) else {
+            return;
+        };
+        chunks.remove(&(chunk[0], chunk[1]));
+        if chunks.is_empty() {
+            self.by_dimension.remove(dimension);
+        }
+    }
+
+    /// Forget every chunk of `dimension` (its level unloaded).
+    pub fn forget_dimension(&mut self, dimension: &str) {
+        self.by_dimension.remove(dimension);
+    }
+
+    /// Forget every chunk of every dimension (world close / new world).
+    pub fn reset_all(&mut self) {
+        self.by_dimension.clear();
+    }
+
+    /// How many chunks of `dimension` are tracked as loaded.
+    pub fn loaded_count(&self, dimension: &str) -> usize {
+        self.by_dimension
+            .get(dimension)
+            .map_or(0, |chunks| chunks.len())
+    }
+
+    /// The tracked chunks of `dimension` nearest `origin` (chunk coords),
+    /// by squared euclidean distance, ties by `(x, z)`, capped at `limit`.
+    pub fn nearest(&self, dimension: &str, origin: [i32; 2], limit: usize) -> Vec<(i32, i32)> {
+        let Some(chunks) = self.by_dimension.get(dimension) else {
+            return Vec::new();
+        };
+        let mut sorted: Vec<(i64, i32, i32)> = chunks
+            .iter()
+            .map(|&(x, z)| {
+                let dx = i64::from(x) - i64::from(origin[0]);
+                let dz = i64::from(z) - i64::from(origin[1]);
+                (dx * dx + dz * dz, x, z)
+            })
+            .collect();
+        sorted.sort_unstable();
+        sorted.truncate(limit);
+        sorted.into_iter().map(|(_, x, z)| (x, z)).collect()
+    }
+}
+
+/// The chunk holding block position `pos` (16x16 blocks, floor division).
+pub fn chunk_of_block(pos: [i32; 3]) -> [i32; 2] {
+    [pos[0].div_euclid(16), pos[2].div_euclid(16)]
+}
+
+/// The header `/cu chunks bylocation` prints before the chunk lines.
+pub fn chunks_header(dimension: &str, total: usize, shown: usize) -> String {
+    format!("Chunks in {dimension}: {total} loaded, showing nearest {shown}")
+}
+
+/// One `/cu chunks bylocation` line: the chunk's `x, z` (vanilla's
+/// `ChunkPos.toString` form, `LoadedChunkData.java:137`).
+pub fn chunk_line(chunk: (i32, i32)) -> String {
+    format!("{}, {}", chunk.0, chunk.1)
+}
+
+/// The whole `/cu chunks bylocation` reply as one message: header then one
+/// chunk per line. Sent as a single feedback call because a burst of
+/// per-line feedback calls in one command invocation arrives collapsed to
+/// its first line at this pin (measured in game: header only).
+pub fn chunks_reply(dimension: &str, total: usize, nearest: &[(i32, i32)]) -> String {
+    let mut reply = chunks_header(dimension, total, nearest.len());
+    for chunk in nearest {
+        reply.push('\n');
+        reply.push_str(&chunk_line(*chunk));
+    }
+    reply
+}
 
 /// The message upstream prints after a manual item clear.
 pub fn removed_message(count: usize) -> String {
@@ -960,6 +1083,109 @@ mod tests {
         assert_eq!(
             title_command("say \"hi\"\\"),
             "title @a title {\"text\":\"say \\\"hi\\\"\\\\\",\"color\":\"dark_red\"}"
+        );
+    }
+
+    #[test]
+    fn chunks_bylocation_parses_both_spellings_and_roots() {
+        assert_eq!(parse("cu chunks bylocation"), Action::ChunksByLocation);
+        assert_eq!(parse("cu chunks byLocation"), Action::ChunksByLocation);
+        assert_eq!(
+            parse("crashutilities chunks bylocation"),
+            Action::ChunksByLocation
+        );
+        assert_eq!(
+            parse("cu chunks bylocation FULL"),
+            Action::Usage(CHUNKS_USAGE)
+        );
+        assert_eq!(parse("cu chunks byticket"), Action::Usage(CHUNKS_USAGE));
+        assert_eq!(parse("cu chunks"), Action::Usage(CHUNKS_USAGE));
+    }
+
+    #[test]
+    fn a_loaded_chunk_is_tracked_once_and_pruned_on_unload() {
+        let mut table = ChunkTable::new();
+        table.mark_loaded("minecraft:the_end", [0, 0]);
+        table.mark_loaded("minecraft:the_end", [0, 0]);
+        table.mark_loaded("minecraft:the_end", [3, -2]);
+        assert_eq!(table.loaded_count("minecraft:the_end"), 2);
+        table.mark_unloaded("minecraft:the_end", [0, 0]);
+        assert_eq!(table.loaded_count("minecraft:the_end"), 1);
+        assert_eq!(
+            table.nearest("minecraft:the_end", [0, 0], CHUNK_LIST_LIMIT),
+            vec![(3, -2)]
+        );
+        // Unloading an absent chunk, or one of another dimension, is a no-op.
+        table.mark_unloaded("minecraft:the_end", [0, 0]);
+        table.mark_unloaded("minecraft:the_nether", [3, -2]);
+        assert_eq!(table.loaded_count("minecraft:the_end"), 1);
+    }
+
+    #[test]
+    fn forget_dimension_and_reset_clear_only_their_scope() {
+        let mut table = ChunkTable::new();
+        table.mark_loaded("minecraft:the_end", [1, 1]);
+        table.mark_loaded("minecraft:the_nether", [1, 1]);
+        table.forget_dimension("minecraft:the_end");
+        assert_eq!(table.loaded_count("minecraft:the_end"), 0);
+        assert_eq!(table.loaded_count("minecraft:the_nether"), 1);
+        table.reset_all();
+        assert_eq!(table.loaded_count("minecraft:the_nether"), 0);
+    }
+
+    #[test]
+    fn nearest_puts_the_callers_chunk_first_then_by_distance() {
+        let mut table = ChunkTable::new();
+        for chunk in [[5, 5], [1, 0], [0, 0], [-1, 0], [0, 2], [100, 100]] {
+            table.mark_loaded("minecraft:the_end", chunk);
+        }
+        // Distance squared from (0,0): (0,0)=0, then the ring at 1 ordered by
+        // (x, z) tie-break, then (0,2)=4, (5,5)=50, (100,100)=20000.
+        assert_eq!(
+            table.nearest("minecraft:the_end", [0, 0], CHUNK_LIST_LIMIT),
+            vec![(0, 0), (-1, 0), (1, 0), (0, 2), (5, 5), (100, 100)]
+        );
+        // The limit caps the nearest-first listing, never the caller's chunk.
+        assert_eq!(
+            table.nearest("minecraft:the_end", [0, 0], 3),
+            vec![(0, 0), (-1, 0), (1, 0)]
+        );
+        // A dimension with no tracked chunks lists nothing.
+        assert!(
+            table
+                .nearest("minecraft:overworld", [0, 0], CHUNK_LIST_LIMIT)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn block_positions_map_to_their_chunk_with_floor_division() {
+        assert_eq!(chunk_of_block([0, 64, 0]), [0, 0]);
+        assert_eq!(chunk_of_block([15, 64, 31]), [0, 1]);
+        assert_eq!(chunk_of_block([16, 64, -1]), [1, -1]);
+        assert_eq!(chunk_of_block([-1, 64, -17]), [-1, -2]);
+    }
+
+    #[test]
+    fn chunk_reply_lines_are_exact() {
+        assert_eq!(
+            chunks_header("minecraft:the_end", 613, 64),
+            "Chunks in minecraft:the_end: 613 loaded, showing nearest 64"
+        );
+        assert_eq!(
+            chunks_header("minecraft:the_nether", 3, 3),
+            "Chunks in minecraft:the_nether: 3 loaded, showing nearest 3"
+        );
+        assert_eq!(chunk_line((0, 0)), "0, 0");
+        assert_eq!(chunk_line((-4, 17)), "-4, 17");
+        assert_eq!(
+            chunks_reply("minecraft:the_end", 841, &[(0, 0), (-1, 0)]),
+            "Chunks in minecraft:the_end: 841 loaded, showing nearest 2\n0, 0\n-1, 0"
+        );
+        assert_eq!(CHUNKS_USAGE, "usage: /cu chunks bylocation");
+        assert!(
+            HELP.iter()
+                .any(|line| line.contains("/cu chunks bylocation"))
         );
     }
 }

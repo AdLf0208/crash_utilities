@@ -24,21 +24,21 @@ use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard};
 
 use mod_api::{
-    self, BlockShapeKind, Command, CommandArgumentValue, CommandInvocation, CommandSource,
-    ConfigKind, ConfigLoadingEvent, ConfigReloadingEvent, EntityRef, EntityTickListenedEvent,
-    EntityTickPreEvent, Flow, Hooks, HostSide, MobCategory, PlayerRef, RegisterCommandsEvent,
-    RegisterConfigsEvent, RunModCommandEvent, ServerAboutToStartEvent, ServerHost, ServerTickEvent,
-    ServerTickPhase, Tag, Text,
+    self, BlockShapeKind, ChunkLoadEvent, ChunkUnloadEvent, Command, CommandArgumentValue,
+    CommandInvocation, CommandSource, ConfigKind, ConfigLoadingEvent, ConfigReloadingEvent,
+    EntityRef, EntityTickListenedEvent, EntityTickPreEvent, Flow, Hooks, HostSide, MobCategory,
+    PlayerRef, RegisterCommandsEvent, RegisterConfigsEvent, RunModCommandEvent,
+    ServerAboutToStartEvent, ServerHost, ServerTickEvent, ServerTickPhase, Tag, Text,
 };
 
 use crate::runtime::{
-    Action, ClearSchedule, ColumnBlock, Config, HELP, ROOTS, already_scheduled_message,
-    clear_schedule, cleared_message, count_message, dimension_bounds, disabled_message,
-    entity_data_message, entity_found_message, kind_matches, no_entities_message,
-    no_safe_spot_message, parse, parse_config, period_ticks, prevented_message, removed_message,
-    safe_spot, short, teleport_failed_message, teleported_message, teleporting_message,
-    title_command, to_toml, unknown_dimension_message, unsticking_message, unstuck_message,
-    warning_message,
+    Action, CHUNK_LIST_LIMIT, ChunkTable, ClearSchedule, ColumnBlock, Config, HELP, ROOTS,
+    already_scheduled_message, chunk_of_block, chunks_reply, clear_schedule, cleared_message,
+    count_message, dimension_bounds, disabled_message, entity_data_message, entity_found_message,
+    kind_matches, no_entities_message, no_safe_spot_message, parse, parse_config, period_ticks,
+    prevented_message, removed_message, safe_spot, short, teleport_failed_message,
+    teleported_message, teleporting_message, title_command, to_toml, unknown_dimension_message,
+    unsticking_message, unstuck_message, warning_message,
 };
 
 /// The mod's id: the config's owner, and the manifest's identity.
@@ -82,6 +82,14 @@ enum Pending {
         player: PlayerRef,
         name: String,
     },
+    /// `/cu chunks bylocation` is answered at the next server tick, like
+    /// `unstuck`: the caller's position read inside `run_mod_command` does
+    /// not reflect where the player actually is (measured in game: the
+    /// travel leg listed chunk `0, 0` first from 100 chunks away).
+    ChunksByLocation {
+        player: PlayerRef,
+        dimension: String,
+    },
 }
 
 /// The port's own state for one open world.
@@ -108,6 +116,10 @@ struct Mod {
     /// are pruned when a command finds the entity gone. A `BTreeMap` keeps the
     /// readouts in id order.
     tracked: Mutex<BTreeMap<u32, (String, String)>>,
+    /// The chunks seen loaded, per dimension, for `/cu chunks bylocation`.
+    /// Pruned on `chunk_unload` and reset with the world, like `tracked` —
+    /// except at `server_started`, before which the spawn chunks already load.
+    chunks: Mutex<ChunkTable>,
 }
 
 impl Mod {
@@ -121,6 +133,12 @@ impl Mod {
         self.tracked
             .lock()
             .expect("the crashutilities entity table is held for one short step")
+    }
+
+    fn chunks(&self) -> MutexGuard<'_, ChunkTable> {
+        self.chunks
+            .lock()
+            .expect("the crashutilities chunk table is held for one short step")
     }
 
     /// Take a config the game read (or re-read) for this mod.
@@ -287,6 +305,20 @@ impl Mod {
                     feedback(host, &no_entities_message(needle));
                 }
             }
+            Action::ChunksByLocation => {
+                let Some(player) = caller else {
+                    feedback(host, PLAYER_ONLY);
+                    return;
+                };
+                // Answered at the next server tick (see `Pending`): queue it.
+                let mut guard = self.state();
+                if let Some(state) = guard.as_mut() {
+                    state.pending.push(Pending::ChunksByLocation {
+                        player,
+                        dimension: dimension.to_owned(),
+                    });
+                }
+            }
             Action::CallItemClear => self.start_manual_clear(host, dimension),
             Action::Teleport { dimension, pos } => {
                 self.queue_teleport(host, caller, dimension, pos);
@@ -346,6 +378,8 @@ impl Hooks for Mod {
         state.countdown = None;
         state.ticks = 0;
         state.next_periodic = period_ticks(state.config.timer_minutes);
+        // No chunk of the world being opened can be tracked yet.
+        self.chunks().reset_all();
     }
 
     /// The `/cu` usages, at permission level 2 (upstream's `CommandUtils.java:21`).
@@ -400,7 +434,7 @@ impl Hooks for Mod {
             (std::mem::take(&mut state.pending), state.countdown.take())
         };
         for item in pending {
-            run_pending(host, item);
+            run_pending(host, item, &self.chunks);
         }
         if let Some(countdown) = countdown {
             let next = advance_countdown(host, countdown);
@@ -453,9 +487,23 @@ impl Hooks for Mod {
         forget(&mut self.tracked(), event.entity);
     }
 
+    /// A chunk came into the world: remember it for `/cu chunks bylocation`.
+    /// The chunks around the spawn arrive before `server_started`, so they are
+    /// tracked here and never reset away there.
+    fn chunk_load(&self, _host: &mut dyn ServerHost, event: &mut ChunkLoadEvent<'_>) {
+        self.chunks().mark_loaded(event.dimension, event.chunk);
+    }
+
+    /// A chunk left the world: forget it, so the table stays bounded by the
+    /// chunks that are actually loaded.
+    fn chunk_unload(&self, _host: &mut dyn ServerHost, event: &mut ChunkUnloadEvent<'_>) {
+        self.chunks().mark_unloaded(event.dimension, event.chunk);
+    }
+
     /// A level unloaded: every entity the table holds in that dimension is gone with it.
     fn level_unload(&self, _host: &mut dyn ServerHost, event: &mut mod_api::LevelUnloadEvent<'_>) {
         forget_dimension(&mut self.tracked(), event.dimension);
+        self.chunks().forget_dimension(event.dimension);
     }
 
     /// A world opened or closed: the world's entities leave with it (a world close is not told to
@@ -472,6 +520,7 @@ impl Hooks for Mod {
                 | mod_api::WorldPhase::WorldCloseFailed
         ) {
             forget_world(&mut self.tracked());
+            self.chunks().reset_all();
         }
     }
 
@@ -521,6 +570,7 @@ fn usages() -> Vec<String> {
             usages.push(format!("{root} {entities} find <name:word>"));
         }
         usages.push(format!("{root} help"));
+        usages.push(format!("{root} chunks bylocation"));
         usages.push(format!("{root} callitemclear"));
         usages.push(format!(
             "{root} tp <dimension:word> <x:integer> <y:integer> <z:integer>"
@@ -586,7 +636,7 @@ fn advance_countdown(host: &mut dyn ServerHost, mut countdown: Countdown) -> Opt
 }
 
 /// Run one queued self-teleport. A player who logged off in between is skipped.
-fn run_pending(host: &mut dyn ServerHost, pending: Pending) {
+fn run_pending(host: &mut dyn ServerHost, pending: Pending, chunks: &Mutex<ChunkTable>) {
     match pending {
         Pending::Teleport {
             player,
@@ -641,6 +691,28 @@ fn run_pending(host: &mut dyn ServerHost, pending: Pending) {
                 let line = teleport_failed_message(&name);
                 let _ = player.tell(host, Text::literal(line));
             }
+        }
+        Pending::ChunksByLocation { player, dimension } => {
+            if player.name(host).is_none() {
+                return;
+            }
+            let Some([x, y, z]) = player.entity().position(host) else {
+                return;
+            };
+            let origin = chunk_of_block([x.floor() as i32, y.floor() as i32, z.floor() as i32]);
+            // Snapshot under the lock, print unlocked (the entity-table rule).
+            // One joined message: per-line bursts arrive collapsed to their
+            // first line at this pin (measured in game).
+            let (total, nearest) = {
+                let table = chunks
+                    .lock()
+                    .expect("the crashutilities chunk table is held for one short step");
+                let total = table.loaded_count(&dimension);
+                let nearest = table.nearest(&dimension, origin, CHUNK_LIST_LIMIT);
+                (total, nearest)
+            };
+            let line = chunks_reply(&dimension, total, &nearest);
+            let _ = player.tell(host, Text::literal(line));
         }
     }
 }
