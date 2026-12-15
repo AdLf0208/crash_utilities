@@ -502,3 +502,163 @@ Skills: superpowers/using-superpowers, brainstorming, writing-plans, test-driven
 > block's collision shape, so it never places you inside a slab. `src/runtime.rs` is byte-identical
 > to the 0.1.0 file (sha256 `777239b6…7fb1`), so the rules and every message are unchanged.
 > `tools/e2e.sh` now drives a launcher-built game and has not been re-run here.
+
+## Review fixes (2026-11-18, PR #1255)
+
+The reviewer found the entity-tick hook retained one table entry per distinct entity id with no
+pruning or reset, so routine player-driven entity churn grew memory and slowed `/cu e` over long
+uptimes.
+
+- **Fix.** `entity_leave_level` forgets the id the moment it is removed (despawn, merge, pickup,
+  kill, portal, chunk unload); `level_unload` forgets that dimension; `world_lifecycle`
+  (open-failed/close-final/close-failed) and `server_started` reset the table. The ids are read
+  under the table's lock and `discard` runs unlocked — a removal fires `entity_leave_level`, which
+  locks the same table, and holding it there deadlocked the server thread (the in-game run caught
+  it before this was recorded).
+- **Also fixed.** The `remove items` literal shadowed the `<type:word>` argument in the merged
+  tree, so `/cu e remove sheep` was accepted and silently dropped; a single `remove <type:word>`
+  usage handles `items` as a value (`runtime::parse` maps it to `RemoveItems`).
+- **Tests.** `a_despawned_entity_is_forgotten`, `a_level_unload_forgets_only_that_dimension`,
+  `a_world_start_or_close_resets_the_table`.
+- **Entry findings (not the package):** `kind = "mod"` → the native-mod kind, and the upstream link
+  `https://github.com/Darkere/CrashUtilities` belong to `mods/crashutilities.toml` (orchestrator).
+- **In-game.** The full scenario passes, including `/cu e remove sheep` (the deadlock case) and the
+  remove/dispatch fix; evidence `../_shared/evidence/crashutilities-e2e/e2e-launcher.log`
+  (`PASS` + `EXIT:0`) and `e2e-launcher-control.log` (`EXIT:1`); checker green.
+- **Package.** `crashutilities.hmod`, **0.2.1**, 33,996 B, sha256
+  `bf9b6ca6faaac51aeac4860ec0f6d2fd47150e1dbb8dd6468a845c068f8ed858`; two builds byte-identical,
+  `check` and `fits --build 0b14f8a` exit 0.
+
+Skills: superpowers/using-superpowers, brainstorming, writing-plans, test-driven-development, systematic-debugging, verification-before-completion; BeautifulRust/rust-best-practices, rust-port, rust-review
+
+## Recut 0.2.2 at pin 7ec3f5b (2026-12-15)
+
+Re-cut from the frozen 0.2.1 package (33,996 B, sha256
+`bf9b6ca6faaac51aeac4860ec0f6d2fd47150e1dbb8dd6468a845c068f8ed858`, pin
+`0b14f8acfd97fa2c750e42795249dcc981178ca4`) to campaign pin Horizon
+`7ec3f5b46c2cd06bff377e8080bffef3e7edff19` + mixins
+`e59da9094f0c2fdda6c627fe9eff22dec6a906f0`, launcher 0.2.109. This crosses
+two retired pins: `0b14f8a` -> `11cd443` (never built) -> `7ec3f5b`.
+Audit log: `ports/_shared/evidence/crashutilities-recut7ec3f5b/audit.log`
+(copy in `ports/_shared/evidence/crashutilities/repin-7ec3f5b/audit.log`).
+
+### Repin audit verdicts (per surface, frozen `uses.json` vs 7ec3f5b `surface.json`)
+
+- Frozen package carries 273 used surface entries: capability 1, handle 56,
+  hook 33, macro 1, method 26, part 4, trait 12, type 140.
+- All 273 are **present with identical hashes at `0b14f8a`, at `11cd443`,
+  and at `7ec3f5b`** (0 missing, 0 changed at every pin), so no used
+  signature changed on either hop.
+- `7ec3f5b` `sdk.json` declares `surface.source = "breaking"` with 809
+  cumulative changes since `f1bb66f`. The intersect with this port's used
+  ids is `trait:ClientHost`, `trait:Host`, `trait:ServerHost`,
+  `type:Block`, `type:Command` — all additive members only:
+  - `type:Block`: used fields `id`/`item`/`template` present-identical; the
+    port constructs no `Block` (no content registration). New field
+    `Block.scaffolding_collision` (7ec3f5b) and `Block.attachment_direction`
+    (already 11cd443) are never set or read. Not touched.
+  - `type:Command`: used handles `Command::new`/`Command::op` and fields
+    `level`/`usage` present-identical; new `Command.denied` member and
+    `denied_message`/`with_node` handles are additive and unused. Not touched.
+  - `trait:Host`/`ServerHost`/`ClientHost`: hashes identical at all three
+    pins; added methods are additive. Not touched.
+- Enumerated breaking subset — **none used, none touched**:
+  `entity_inside` (both-sides), `living_breathe` `[air, max]`,
+  `server_list_ping` `address` (v2), `GeneralEntityCategory` variants,
+  `SceneBlock.light`, `SpecialModelPart.item_transform`, `PoseOp` Rotate,
+  `DatapackField`/`DatapackValue`. The port implements none of these hooks
+  or types.
+- Verdict: no irreconcilable surface, no `blocked(<symbol>)`.
+- Registry main (GitLab API, project 89912220, `mods/crashutilities.toml`):
+  sole version 0.2.1 at the frozen sha, owners `[AdLf0208]`, kind
+  `native-mod`, licence MIT. Bump target 0.2.2 unused; this is an Update.
+
+### Adaptations (minimal, recorded deviations)
+
+- Product code: **none**. `src/runtime.rs` (sha256 `777239b65576...7fb1`),
+  `src/lib.rs` and `src/nbt_text.rs` are byte-unchanged; runtime carry-over
+  is total. Only `horizon-mod.toml` (`version` 0.2.1 -> 0.2.2, `[native]
+  horizon` `0b14f8a...` -> `7ec3f5b46c...`) and `Cargo.toml` (`version`
+  0.2.2) changed. Mixins pin unchanged.
+- `.horizon/sdk` restaged from `ports/_shared/sdk/7ec3f5b/` (channel
+  `api-source.tar.xz` into `api/`, plus its `sdk.json`/`surface.json` and
+  the full pin in `build`).
+- Harness only (not packed): `tools/e2e.sh` CTL default folder
+  `horizon-11cd443` -> `horizon-7ec3f5b`. Behaviour and assertions untouched.
+- Launcher route: forwarded launcher build logged EXIT:7 (remote Nightly
+  not 7ec3f5b, no MC install; `launcher-build-forwarded*.log`), then the
+  pin-built launcher override scoped-local built
+  `native-7ec3f5b-c7788df3efc7` carrying crashutilities 0.2.2
+  (`launcher-build-local.log`). Queue at that choice: local 5/5 running,
+  15 waiting; compile steps were forwarded throughout (Tier R).
+
+### Ladder (forwarded first, `BUILD_LOCAL` unset, bare PATH)
+
+| step | result | log (`repin-7ec3f5b/`) |
+|---|---|---|
+| unit | **33 passed**, 0 failed (22 runtime + 8 nbt_text + 3 glue) | `sdk-test.log` |
+| clippy | exit 0, 0 warnings (`-D warnings`) | `sdk-clippy.log` |
+| fmt | `cargo fmt -- --check` exit 0 | `sdk-fmt.log` |
+| build x2 | byte-identical, cmp clean | `sdk-build1.log`, `sdk-build2.log` |
+| check | 0.2.2 `native-1/7ec3f5b.../e59da909...`, exit 0 | `sdk-check.log` |
+| fits | `7ec3f5b  made for` (full pin), exit 0 | `sdk-fits.log` |
+| verify-sdk-package | 1/1 verified, exit 0 | `verify-sdk-package-final.log` |
+
+Package: **0.2.2, 34,110 B, sha256
+`b5ed713c9abd050b1a18c1ddb66fc9a90cbde5f05c2162bdba932019184ad556`**, 9 entries,
+new `uses.json` 277 entries made for `7ec3f5b46c...`. Before: 0.2.1,
+33,996 B, `bf9b6ca6...858`.
+
+### In-game re-proof on the new bytes (full existing scenario)
+
+Scenario legs were stated in the audit log before running (derived from
+this file's tail and `tools/e2e.sh`). All parsed exact, none weakened:
+
+- **Default** (`e2e-default.log`): PASS + EXIT:0 —
+  `cu e entitydata sheep` printed `minecraft:sheep` + `Flossy`;
+  `cu e find Flossy` printed `name "Flossy"`;
+  `cu e find Nobody` printed `No entities matching Nobody found`;
+  `cu e remove sheep` printed `Removed 1 Entities` (sheep 0, cow 1, items 5);
+  `cu callitemclear` printed `5 Item Entities in World. Limit is set to 1`,
+  `ITEMCLEAR IN 2 SECONDS`, then `5 Items cleared` (End items 0, cow 1);
+  `cu tp nowhere 0 70 0` printed `Unknown dimension nowhere` and moved nobody
+  (still `0.5 64.0 0.5` in `minecraft:the_end`);
+  `cu tp the_nether 10 70 10` landed in `minecraft:the_nether` at
+  `10.0 70.0 10.0` with the 3 Nether control drops kept;
+  `cu unstuck` printed the safe-spot message at `10 72 10`, player at
+  `10.5 72.0 10.5`. The same log's CONTROL_GAME leg: the identical
+  `cu callitemclear` on a package-less game left all 5 drops (5 -> 5).
+- **COUNTERFACTUAL=1** (`e2e-counterfactual.log`): COUNTERFACTUAL PASS +
+  EXIT:0 — `cu help` left items 5, cow 1, sheep 1.
+- **SELFTEST=1** (`e2e-selftest.log`): FAIL + EXIT:1 — inverted expectation
+  `0 End item entities remain, expected 5` at the countdown assertion.
+- Vision: no screenshot claimed (headless scenario, no rendered output).
+
+Coverage: unchanged behaviour, re-proven in full above. The deferred rows
+in §Gaps are unchanged (no scope growth in a recut).
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-review
+
+### Changelog 0.2.2
+
+Re-cut at Horizon 7ec3f5b (mixins e59da909, launcher 0.2.109) from the frozen
+0b14f8a pin. No behaviour change: all 273 used surface ids are present with
+identical hashes at the new pin, src/runtime.rs is byte-identical, and the
+full in-game scenario (entitydata/find/remove, callitemclear countdown, tp
+refusal and cross-dimension tp, unstuck) plus its counterfactual, selftest
+and no-package control pass on the new bytes.
+
+## Next slice
+
+`cu chunks byLocation` — the `chunks *` gap line in §Gaps above. At
+7ec3f5b the `chunk_load`/`chunk_unload` hooks (with `dimension`/`chunk`
+fields) and `Hooks::chunk_load`/`chunk_unload` methods are present in
+`surface.json`, so the loaded-chunk set can be tracked per dimension the
+same way `entity_tick_pre` tracks entities (prune on unload, reset on world
+lifecycle). Why it fits: server-only/logic tier, same tracked-table pattern
+already in `src/lib.rs`, closes a named gap with no new API risk
+(`chunks byTicket` stays behind its own gate). In-game assertion: stand in
+The End at a known chunk, `ctl chat "/cu chunks bylocation"`, parse the
+reply and assert the chunk containing the player is listed (and first, by
+distance); a far unloaded chunk must not appear; `SELFTEST=1` inverts the
+first-entry expectation and must FAIL with EXIT:1.

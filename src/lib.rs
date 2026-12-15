@@ -272,7 +272,7 @@ impl Mod {
                 feedback(host, &removed_message(removed));
             }
             Action::RemoveEntities { filter } => {
-                let removed = remove_entities(host, &mut self.tracked(), dimension, filter);
+                let removed = remove_entities(host, &self.tracked, dimension, filter);
                 feedback(host, &removed_message(removed));
             }
             Action::EntityData { filter } => {
@@ -442,6 +442,44 @@ impl Hooks for Mod {
         Flow::Continue
     }
 
+    /// An entity left a level (picked up, merged, despawned, burnt, blown up, killed, taken by a
+    /// hopper, a portal, or its chunk unloaded): forget it, so the table stays bounded by the
+    /// entities that are actually live and a long uptime's churn cannot grow it.
+    fn entity_leave_level(
+        &self,
+        _host: &mut dyn ServerHost,
+        event: &mut mod_api::EntityLeaveLevelEvent<'_>,
+    ) {
+        forget(&mut self.tracked(), event.entity);
+    }
+
+    /// A level unloaded: every entity the table holds in that dimension is gone with it.
+    fn level_unload(&self, _host: &mut dyn ServerHost, event: &mut mod_api::LevelUnloadEvent<'_>) {
+        forget_dimension(&mut self.tracked(), event.dimension);
+    }
+
+    /// A world opened or closed: the world's entities leave with it (a world close is not told to
+    /// every entity), so the table is reset here as well as on each entity's own leave.
+    fn world_lifecycle(
+        &self,
+        _host: &mut dyn ServerHost,
+        event: &mut mod_api::WorldLifecycleEvent<'_>,
+    ) {
+        if matches!(
+            event.phase,
+            mod_api::WorldPhase::WorldOpenFailed
+                | mod_api::WorldPhase::WorldCloseFinal
+                | mod_api::WorldPhase::WorldCloseFailed
+        ) {
+            forget_world(&mut self.tracked());
+        }
+    }
+
+    /// A server starts: nothing from an earlier world may be walked by `/cu e`.
+    fn server_started(&self, _host: &mut dyn ServerHost, _event: &mut mod_api::ServerStartedEvent) {
+        forget_world(&mut self.tracked());
+    }
+
     /// The game tells entity ticks only while a mod listens; this mod does, or
     /// `entity_tick_pre` never fires and `/cu e` sees nothing.
     fn entity_tick_listened(
@@ -453,15 +491,31 @@ impl Hooks for Mod {
     }
 }
 
+/// Remove one entity from the tracked table, if it is there.
+fn forget(tracked: &mut BTreeMap<u32, (String, String)>, id: u32) {
+    tracked.remove(&id);
+}
+
+/// Remove every entity the table holds in `dimension`.
+fn forget_dimension(tracked: &mut BTreeMap<u32, (String, String)>, dimension: &str) {
+    tracked.retain(|_, (known, _)| known != dimension);
+}
+
+/// Reset the table when a world or server starts or closes.
+fn forget_world(tracked: &mut BTreeMap<u32, (String, String)>) {
+    tracked.clear();
+}
+
 /// Every usage the tree declares: both upstream roots, the three entity aliases,
 /// and the spellings the dispatcher's lowercase literals allow.
 fn usages() -> Vec<String> {
     let mut usages = Vec::new();
     for root in ROOTS {
         for entities in ["e", "entities", "entity"] {
-            // The `items` literal wins over the `<type>` argument when it is
-            // typed, as vanilla's tree gives a literal node priority.
-            usages.push(format!("{root} {entities} remove items"));
+            // One usage only: a literal `remove items` beside the `<type>` argument makes the
+            // dispatcher's merged tree shadow the argument node, so `/cu e remove sheep` was
+            // accepted and silently dropped. `items` is a value of the same argument, and
+            // `runtime::parse` maps it to `RemoveItems`.
             usages.push(format!("{root} {entities} remove <type:word>"));
             usages.push(format!("{root} {entities} entitydata <type:word>"));
             usages.push(format!("{root} {entities} find <name:word>"));
@@ -661,9 +715,14 @@ fn clear_items(host: &mut dyn ServerHost, dimension: &str) -> usize {
 /// Remove every tracked entity of `dimension` matching `filter`; returns how many
 /// went. Everything leaves without loot (`Entity.discard`), as upstream's `e
 /// remove` does.
+///
+/// The table's lock is **not** held across `discard`: a removal fires
+/// `entity_leave_level`, whose handler locks the same table, so holding it there would
+/// deadlock the server thread (the harness saw the whole server stop answering). The ids are
+/// read under the lock, then each `discard` runs unlocked and the table is pruned afterwards.
 fn remove_entities(
     host: &mut dyn ServerHost,
-    tracked: &mut BTreeMap<u32, (String, String)>,
+    tracked: &Mutex<BTreeMap<u32, (String, String)>>,
     dimension: &str,
     filter: &str,
 ) -> usize {
@@ -672,22 +731,31 @@ fn remove_entities(
     if kind_matches("minecraft:item", filter) {
         return clear_items(host, dimension);
     }
-    let ids = matching_ids(host, tracked, dimension, filter);
+    let ids = matching_ids(host, &lock_tracked(tracked), dimension, filter);
     let mut removed = 0;
     for id in ids {
         let Some(entity) = host.entity(id) else {
-            tracked.remove(&id);
+            forget(&mut lock_tracked(tracked), id);
             continue;
         };
         if entity.discard(host) {
-            tracked.remove(&id);
+            forget(&mut lock_tracked(tracked), id);
             removed += 1;
         } else if host.entity(id).is_none() {
             // Gone since it last ticked (died, unloaded): forget it.
-            tracked.remove(&id);
+            forget(&mut lock_tracked(tracked), id);
         }
     }
     removed
+}
+
+/// The tracked table's lock, for the free helpers below.
+fn lock_tracked<'a>(
+    tracked: &'a Mutex<BTreeMap<u32, (String, String)>>,
+) -> MutexGuard<'a, BTreeMap<u32, (String, String)>> {
+    tracked
+        .lock()
+        .expect("the crashutilities entity table is held for one short step")
 }
 
 /// Print each matching entity's saved NBT as SNBT, one chat line each; returns
@@ -792,4 +860,60 @@ fn kind_matches_filter(host: &mut dyn ServerHost, id: u32, kind: &str, filter: &
 /// A chat line to whoever ran the command.
 fn feedback(host: &mut dyn ServerHost, line: &str) {
     let _ = host.commands().feedback(Text::literal(line));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table() -> BTreeMap<u32, (String, String)> {
+        BTreeMap::from([
+            (
+                1,
+                (
+                    "minecraft:overworld".to_owned(),
+                    "minecraft:zombie".to_owned(),
+                ),
+            ),
+            (
+                2,
+                (
+                    "minecraft:overworld".to_owned(),
+                    "minecraft:item".to_owned(),
+                ),
+            ),
+            (
+                3,
+                (
+                    "minecraft:the_nether".to_owned(),
+                    "minecraft:piglin".to_owned(),
+                ),
+            ),
+        ])
+    }
+
+    #[test]
+    fn a_despawned_entity_is_forgotten() {
+        let mut tracked = table();
+        forget(&mut tracked, 2);
+        assert!(!tracked.contains_key(&2), "the despawned id is gone");
+        assert_eq!(tracked.len(), 2, "the others stay");
+        forget(&mut tracked, 99);
+        assert_eq!(tracked.len(), 2, "forgetting an absent id changes nothing");
+    }
+
+    #[test]
+    fn a_level_unload_forgets_only_that_dimension() {
+        let mut tracked = table();
+        forget_dimension(&mut tracked, "minecraft:overworld");
+        assert_eq!(tracked.len(), 1, "only the nether's entity is left");
+        assert!(tracked.contains_key(&3));
+    }
+
+    #[test]
+    fn a_world_start_or_close_resets_the_table() {
+        let mut tracked = table();
+        forget_world(&mut tracked);
+        assert!(tracked.is_empty(), "no stale entity survives a world");
+    }
 }

@@ -53,7 +53,7 @@ set -euo pipefail
 CLONE=/home/adlf/Desktop/all_the_mods_10_rust_rewrite
 PORT=$CLONE/ports/crashutilities
 # The control binary is shared at the campaign pin; the game is the launcher's build.
-CTL=${CTL:-$CLONE/ports/_shared/bin/horizon-1d63e0a5/horizon-ctl}
+CTL=${CTL:-$CLONE/ports/_shared/bin/horizon-7ec3f5b/horizon-ctl}
 GAME=${GAME:-}
 CONTROL_GAME=${CONTROL_GAME:-}
 RES=${RES:-${HORIZON_RES:-/home/adlf/Desktop/horizon/.local/horizon-client/26.3}}
@@ -222,7 +222,12 @@ echo "== cu e remove sheep (the cow and drops must stay) =="
 say "cu e remove sheep"
 ctl wait 20
 msgs=$(ctl messages 20 | jq -r '.chat[]')
-echo "$msgs" | grep -q "Removed 1 Entities" || fail "missing the remove message"
+if ! echo "$msgs" | grep -q "Removed 1 Entities"; then
+    echo "--- chat after remove:"; echo "$msgs"
+    say "cu e entitydata sheep"; ctl wait 20
+    echo "--- entitydata retry:"; ctl messages 20 | jq -r '.chat[]'
+    fail "missing the remove message"
+fi
 sheep_after=$(sheep)
 cows_after=$(cows)
 before_clear=$(items)
