@@ -136,13 +136,14 @@ The 0.1.0 bundle's plan (historical; the SDK package has no plan — see
 - `blockentity *`: no block-entity enumeration/removal API.
 - `i *` (inventory read/remove/open), `memoryCheck`: no APIs
   (other-player inventories, heap sampling).
-- `chunks byLocation` (0.2.3 substitute, nearest-first tracked form) **and**
-  the faithful `cu chunks bylocation <loc>` status filter (0.2.4, live
-  `loaded_chunks` + `full_status`) are implemented; the plain `cu chunks`
-  counts and `chunks byTicket` are **not** implemented (`byTicket` stays
-  separately gated on its ticket-name mapping). `PRIMED` and
-  `PARTIALLYGENERATED` are accepted words that always reply header-only at
-  this pin (no live source: see the 0.2.4 section's mapping table).
+- `chunks` forms: the 0.2.3 nearest-first substitute, the 0.2.4 faithful
+  `bylocation <loc>` status filter, and the 0.2.5 faithful
+  `byticket <tic>` ticket filter are implemented; the plain `cu chunks`
+  counts are **not** implemented (`blocked(no-live-counts-scope)` is not
+  claimed — they remain simply unimplemented next-slice material).
+  `PRIMED`/`PARTIALLYGENERATED` reply header-only and `ender_pearl`/`start`/
+  `post_teleport`/`unknown` stay silent at this pin (no live source: see the
+  0.2.4/0.2.5 mapping tables).
 - `tp <player>` / offline playerdata: no playerdata load/save API. Only the
   calling player can be teleported.
 - `unstuck <name>` / overworld spawn: no shared-spawn API; the port's safe-spot
@@ -906,3 +907,99 @@ with no upstream equivalent for vanilla types), close as
 `blocked(ticket-name-mapping)` with the measured kind list. Fits
 server-only/logic; closes the last chunks
 sub-form.
+
+## Chunks byTicket (0.2.5, 2026-12-15)
+
+Gate log: `ports/_shared/evidence/crashutilities-chunksbyticket/gate.log`
+(copy in `repin-7ec3f5b/gate.log`). Upstream: `byTicket <tic>`
+(`LoadedChunksCommand.java:30-32`), tickets classification
+`LoadedChunkData.java:94-109` (`no_ticket` bucket `:96`, `TicketType.
+toString()` names `:102`), match-only header `Chunks with <word> Ticket`
+with silent return on no match (`:141-146`), scope `WorldUtils.java:42-56`.
+
+Measured pin kinds (`ChunkRef::tickets`, direct only; emitters in
+`ticket_levels.rs:715-747` + `native_level_refs.rs:480-501`, corroborated by
+pin tests `native_level_refs.rs:2456-2518`):
+
+| Pin kind | Upstream word | Verdict |
+|---|---|---|
+| `player_simulation` | `player` | honest (direct PLAYER ticket at the player's chunk set) |
+| `player_loading` | none | unmapped, never matches |
+| `portal` | `portal` | honest identity |
+| `dragon` | `dragon` | honest identity |
+| `forced` | `forced` | honest identity |
+| `viewed` | none | unmapped, never matches |
+| mod controller id | same string | honest identity |
+| (no mapped kinds) | `no_ticket` | honest bucket |
+| ender_pearl store (never visited) | `ender_pearl` | not observable: silence |
+| start/post_teleport/unknown | — | not observable: silence |
+
+Implemented: `cu chunks byticket <tic:word>` (both roots, level 2) over live
+chunks at server tick (same queued `Pending` route as bylocation), pure
+`ticket_word`/`chunks_with_ticket`/`ticket_reply` rules (silence = `None`
+reply, upstream-exact). Deviations: player-level scope only; pin `(x, z)`
+order; no clickable lines; pin-only kinds (`player_loading`, `viewed`)
+invisible by design. Census note: at this pin's settings the `player` reply
+listed **65** chunks (the pin's simulation set around the player), quoted
+in the e2e log rather than asserted exact.
+
+### Ladder (forwarded first; released launcher primary)
+
+unit **44 passed** (41 baseline + 3 ticket), clippy 0 warnings, fmt clean,
+build ×2 byte-identical, check 0.2.5 exit 0, fits `7ec3f5b made for`,
+verify-sdk-package 1/1 — logs in `repin-7ec3f5b/` (`sdk-*.log`,
+`verify-sdk-package-final.log`; red in `evidence/crashutilities-chunksbyticket/sdk-test-red.log`).
+Launcher per leg: forwarded EXIT:7 (remote Nightly not 7ec3f5b);
+**released 0.2.110 local build, no override** →
+`native-7ec3f5b-969f1dd6479b` carrying 0.2.5.
+
+Package: **0.2.5, 40,451 B, sha256
+`0b4d2ee2459f2df9220a2dc3feafd5aad918e70fa43c6e605133988ab40d4a6d`**
+(after: 0.2.4 was 38,984 B `92084f48...1030`). `runtime.rs` sha256
+`fd8b0cd762ef0858e927de945b1d0a58ac06876dd5d032a8621a92de141fa218`.
+Registry: 0.2.5 verified unused on main (gate log addendum).
+
+### In-game proof on the new bytes
+
+- **Default** PASS + EXIT:0 — substitute exact (End 841 first `0, 0`, far
+  absent; hop `100, 100`; back-End isolation); faithful exact (ENTITY_TICKING
+  census 690 incl. `0, 0`; FULL census 112 excl. `0, 0`); byticket:
+  `Chunks with player Ticket` exact, census 65, `0, 0` present;
+  `cu chunks byticket qqnonsense` silent (no such header in capture);
+  entitydata/find/remove, callitemclear, tp refusal/Nether, unstuck exact;
+  CONTROL_GAME silent for substitute, faithful and byticket forms.
+- **COUNTERFACTUAL=1** PASS + EXIT:0. **SELFTEST=1** FAIL + EXIT:1 —
+  `byticket SELFTEST: expected silence, observed header 'Chunks with player
+  Ticket'` (census 65 quoted before it).
+- Vision: headless, no screenshot claimed.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-review
+
+### Changelog 0.2.5
+
+Adds /cu chunks byticket <tic>: lists the chunks of your level carrying that
+ticket type, with upstream's exact header (Chunks with <tic> Ticket) and
+silence when nothing carries it. The mapping covers player (the simulation
+ticket at your chunk set), portal, dragon, forced and mod ticket kinds, plus
+the no_ticket bucket for chunks with no ticket; the pin-only loading/viewed
+kinds have no upstream word and never match. The 0.2.3 nearest-first form
+and the 0.2.4 status-word form stay. All previous commands unchanged and
+re-proven in game on the new bytes, built with the released launcher 0.2.110.
+
+## Next slice
+
+Plain `cu chunks` counts — the last chunks sub-form (upstream
+`LoadedChunkData.java:115-123`: `<locationType>: <count>` lines plus
+per-ticket counts per location, over the named dimension or all levels).
+Gate first on composing the proven live reads (loaded_chunks + full_status
+words + mapped ticket words per chunk, all at server tick) into one census
+reply, and on whether counts alone (without the GUI note line, which has no
+pin equivalent) are worth shipping as the minimal faithful subset; prove in
+game via `ctl chat "/cu chunks"` that the parsed `ENTITY_TICKING: <n>` count
+equals the bylocation ENTITY_TICKING census from the same run (689/690
+shaped) and the `FULL: <n>` count equals its census (112), SELFTEST=1
+inverting one expected count to FAIL EXIT:1 naming the observed line. If
+census composition cannot be made exact (e.g. chunks the two reads
+disagree on), close with the measured disagreement instead of shipping
+counts that contradict the filters. Fits server-only/logic; closes the
+chunks family.

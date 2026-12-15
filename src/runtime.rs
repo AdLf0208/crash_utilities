@@ -42,6 +42,11 @@ pub enum Action<'a> {
     ChunksByLocationWord {
         loc: &'a str,
     },
+    /// `/cu chunks byticket <tic>`: upstream's ticket-name filter over the
+    /// level's live chunks (`LoadedChunksCommand.java:30-32`).
+    ChunksByTicket {
+        tic: &'a str,
+    },
     /// `callItemClear` (and the lowercase spelling the pin's command tree
     /// accepts as a literal).
     CallItemClear,
@@ -75,9 +80,8 @@ pub const TP_USAGE: &str = "usage: /cu tp <overworld|the_nether|the_end> <x> <y>
 pub const ENTITY_USAGE: &str =
     "usage: /cu e remove <type|hostile> | /cu e entityData <type> | /cu e find <name>";
 
-/// Usage line for a malformed `/cu chunks …`. `byticket` is not implemented
-/// (separately gated); the tracked events carry no ticket (see `ChunkTable`).
-pub const CHUNKS_USAGE: &str = "usage: /cu chunks bylocation [<loc>]";
+/// Usage line for a malformed `/cu chunks …` command.
+pub const CHUNKS_USAGE: &str = "usage: /cu chunks bylocation [<loc>] | /cu chunks byticket <tic>";
 
 /// How many nearest chunks `/cu chunks bylocation` prints at most.
 pub const CHUNK_LIST_LIMIT: usize = 64;
@@ -146,6 +150,9 @@ pub fn parse(line: &str) -> Action<'_> {
         }
         if rest.len() == 3 && matches!(rest[1], "bylocation" | "byLocation") {
             return Action::ChunksByLocationWord { loc: rest[2] };
+        }
+        if rest.len() == 3 && matches!(rest[1], "byticket" | "byTicket") {
+            return Action::ChunksByTicket { tic: rest[2] };
         }
         return Action::Usage(CHUNKS_USAGE);
     }
@@ -217,13 +224,14 @@ fn parse_tp<'a>(rest: &[&'a str]) -> Action<'a> {
 
 /// Help lines for the commands this slice actually implements (upstream's own
 /// list is stale and advertises commands that are not ported).
-pub const HELP: [&str; 11] = [
+pub const HELP: [&str; 12] = [
     "Crash Utilities:",
     "  /cu e remove items - remove every item entity in your level",
     "  /cu e remove <type|hostile> - remove every entity of that kind",
     "  /cu e entityData <type> - print each matching entity's saved NBT",
     "  /cu e find <name> - list entities whose custom name holds <name>",
     "  /cu chunks bylocation [<loc>] - list loaded chunks in your level, nearest first or by status word",
+    "  /cu chunks byticket <tic> - list loaded chunks carrying that ticket type",
     "  /cu callItemClear - count items and clear them after the configured countdown",
     "  /cu tp <overworld|the_nether|the_end> <x> <y> <z> - teleport yourself",
     "  /cu unstuck - move yourself to the highest safe spot in your column",
@@ -347,6 +355,52 @@ pub fn chunks_with_location(chunks: &[((i32, i32), &str)], loc: &str) -> Vec<(i3
         .filter(|(_, word)| *word == loc)
         .map(|(chunk, _)| *chunk)
         .collect()
+}
+
+/// The upstream ticket word for a pin ticket `kind`, measured at the pin
+/// (see the gate log in notes): the simulation ticket at the player's own
+/// chunk is upstream's direct `player` ticket; the pin-only propagated
+/// kinds (`player_loading`, `viewed`) have no upstream word and never match;
+/// every other kind (portal, dragon, forced, mod-controller ids) is its own
+/// upstream word.
+pub fn ticket_word(kind: &str) -> Option<&str> {
+    match kind {
+        "player_simulation" => Some("player"),
+        "player_loading" | "viewed" => None,
+        other => Some(other),
+    }
+}
+
+/// The chunks carrying ticket word `tic` (exact, case-sensitive), or — for
+/// `no_ticket` — the chunks carrying no mapped ticket word at all (upstream's
+/// empty-ticket bucket, `LoadedChunkData.java:96`).
+pub fn chunks_with_ticket(chunks: &[((i32, i32), &[&str])], tic: &str) -> Vec<(i32, i32)> {
+    chunks
+        .iter()
+        .filter(|(_, words)| {
+            if tic == "no_ticket" {
+                words.is_empty()
+            } else {
+                words.contains(&tic)
+            }
+        })
+        .map(|(chunk, _)| *chunk)
+        .collect()
+}
+
+/// Upstream's whole `byTicket` reply as one message (`LoadedChunkData.java:
+/// 141-146`): the header plus one `<x>, <z>` line per match — or `None` when
+/// nothing matches, upstream's silent return (`:143`).
+pub fn ticket_reply(tic: &str, chunks: &[(i32, i32)]) -> Option<String> {
+    if chunks.is_empty() {
+        return None;
+    }
+    let mut reply = format!("Chunks with {tic} Ticket");
+    for chunk in chunks {
+        reply.push('\n');
+        reply.push_str(&chunk_line(*chunk));
+    }
+    Some(reply)
 }
 
 /// Upstream's whole `byLocation` reply as one message: the header, then one
@@ -1182,6 +1236,57 @@ mod tests {
     }
 
     #[test]
+    fn chunks_byticket_parses_and_maps_kinds() {
+        assert_eq!(
+            parse("cu chunks byticket player"),
+            Action::ChunksByTicket { tic: "player" }
+        );
+        assert_eq!(
+            parse("cu chunks byTicket portal"),
+            Action::ChunksByTicket { tic: "portal" }
+        );
+        assert_eq!(
+            parse("crashutilities chunks byticket no_ticket"),
+            Action::ChunksByTicket { tic: "no_ticket" }
+        );
+        assert_eq!(parse("cu chunks byticket"), Action::Usage(CHUNKS_USAGE));
+        // Measured mapping table (gate log): pin kinds -> upstream words.
+        assert_eq!(ticket_word("player_simulation"), Some("player"));
+        assert_eq!(ticket_word("portal"), Some("portal"));
+        assert_eq!(ticket_word("dragon"), Some("dragon"));
+        assert_eq!(ticket_word("forced"), Some("forced"));
+        assert_eq!(ticket_word("some_mod:custom"), Some("some_mod:custom"));
+        assert_eq!(ticket_word("player_loading"), None);
+        assert_eq!(ticket_word("viewed"), None);
+    }
+
+    #[test]
+    fn chunks_with_ticket_filters_and_no_ticket_is_the_empty_bucket() {
+        // (chunk, upstream words from ticket_word over the chunk's kinds)
+        let chunks: &[((i32, i32), &[&str])] = &[
+            ((0, 0), &["player"]),
+            ((1, 0), &[]),
+            ((0, 1), &["portal", "player"]),
+            ((5, 5), &["some_mod:custom"]),
+        ];
+        assert_eq!(chunks_with_ticket(chunks, "player"), vec![(0, 0), (0, 1)]);
+        assert_eq!(chunks_with_ticket(chunks, "portal"), vec![(0, 1)]);
+        assert_eq!(chunks_with_ticket(chunks, "no_ticket"), vec![(1, 0)]);
+        assert!(chunks_with_ticket(chunks, "qqnonsense").is_empty());
+        assert!(chunks_with_ticket(chunks, "Player").is_empty());
+    }
+
+    #[test]
+    fn ticket_reply_is_silent_when_nothing_matches() {
+        assert_eq!(
+            ticket_reply("player", &[(0, 0)]),
+            Some("Chunks with player Ticket\n0, 0".to_owned())
+        );
+        assert_eq!(ticket_reply("qqnonsense", &[]), None);
+        assert_eq!(ticket_reply("player", &[]), None);
+    }
+
+    #[test]
     fn a_loaded_chunk_is_tracked_once_and_pruned_on_unload() {
         let mut table = ChunkTable::new();
         table.mark_loaded("minecraft:the_end", [0, 0]);
@@ -1261,7 +1366,10 @@ mod tests {
             chunks_reply("minecraft:the_end", 841, &[(0, 0), (-1, 0)]),
             "Chunks in minecraft:the_end: 841 loaded, showing nearest 2\n0, 0\n-1, 0"
         );
-        assert_eq!(CHUNKS_USAGE, "usage: /cu chunks bylocation [<loc>]");
+        assert_eq!(
+            CHUNKS_USAGE,
+            "usage: /cu chunks bylocation [<loc>] | /cu chunks byticket <tic>"
+        );
         assert!(
             HELP.iter()
                 .any(|line| line.contains("/cu chunks bylocation"))

@@ -33,11 +33,12 @@ use mod_api::{
 
 use crate::runtime::{
     Action, CHUNK_LIST_LIMIT, ChunkTable, ClearSchedule, ColumnBlock, Config, HELP, ROOTS,
-    already_scheduled_message, chunk_of_block, chunks_reply, chunks_with_location, clear_schedule,
-    cleared_message, count_message, dimension_bounds, disabled_message, entity_data_message,
-    entity_found_message, kind_matches, location_reply, no_entities_message, no_safe_spot_message,
-    parse, parse_config, period_ticks, prevented_message, removed_message, safe_spot, short,
-    teleport_failed_message, teleported_message, teleporting_message, title_command, to_toml,
+    already_scheduled_message, chunk_of_block, chunks_reply, chunks_with_location,
+    chunks_with_ticket, clear_schedule, cleared_message, count_message, dimension_bounds,
+    disabled_message, entity_data_message, entity_found_message, kind_matches, location_reply,
+    no_entities_message, no_safe_spot_message, parse, parse_config, period_ticks,
+    prevented_message, removed_message, safe_spot, short, teleport_failed_message,
+    teleported_message, teleporting_message, ticket_reply, ticket_word, title_command, to_toml,
     unknown_dimension_message, unsticking_message, unstuck_message, warning_message,
 };
 
@@ -92,6 +93,9 @@ enum Pending {
         /// `None` is the tracked substitute (nearest-first); `Some(loc)` is
         /// upstream's status-word filter over live chunks.
         loc: Option<String>,
+        /// `Some(tic)` is upstream's ticket-name filter (`ChunksByTicket`);
+        /// mutually exclusive with `loc`.
+        tic: Option<String>,
     },
 }
 
@@ -320,6 +324,7 @@ impl Mod {
                         player,
                         dimension: dimension.to_owned(),
                         loc: None,
+                        tic: None,
                     });
                 }
             }
@@ -334,6 +339,22 @@ impl Mod {
                         player,
                         dimension: dimension.to_owned(),
                         loc: Some(loc.to_owned()),
+                        tic: None,
+                    });
+                }
+            }
+            Action::ChunksByTicket { tic } => {
+                let Some(player) = caller else {
+                    feedback(host, PLAYER_ONLY);
+                    return;
+                };
+                let mut guard = self.state();
+                if let Some(state) = guard.as_mut() {
+                    state.pending.push(Pending::ChunksByLocation {
+                        player,
+                        dimension: dimension.to_owned(),
+                        loc: None,
+                        tic: Some(tic.to_owned()),
                     });
                 }
             }
@@ -590,6 +611,7 @@ fn usages() -> Vec<String> {
         usages.push(format!("{root} help"));
         usages.push(format!("{root} chunks bylocation"));
         usages.push(format!("{root} chunks bylocation <loc:word>"));
+        usages.push(format!("{root} chunks byticket <tic:word>"));
         usages.push(format!("{root} callitemclear"));
         usages.push(format!(
             "{root} tp <dimension:word> <x:integer> <y:integer> <z:integer>"
@@ -715,8 +737,49 @@ fn run_pending(host: &mut dyn ServerHost, pending: Pending, chunks: &Mutex<Chunk
             player,
             dimension,
             loc,
+            tic,
         } => {
             if player.name(host).is_none() {
+                return;
+            }
+            if let Some(tic) = &tic {
+                // Faithful byTicket form: live chunks of the caller's level,
+                // each chunk's direct ticket kinds mapped to upstream words
+                // (runtime stays pure). Chunks whose ticket read fails are
+                // skipped, not counted as `no_ticket`. No match at all is
+                // upstream's silent return: nothing is sent.
+                let owned: Vec<((i32, i32), Vec<String>)> = player
+                    .level(host)
+                    .and_then(|level| level.loaded_chunks(host))
+                    .map(|loaded| {
+                        loaded
+                            .iter()
+                            .filter_map(|chunk| {
+                                let pos = chunk.pos();
+                                let words = chunk
+                                    .tickets(host)?
+                                    .iter()
+                                    .filter_map(|ticket| ticket_word(&ticket.kind))
+                                    .map(ToOwned::to_owned)
+                                    .collect();
+                                Some(((pos[0], pos[1]), words))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let word_lists: Vec<Vec<&str>> = owned
+                    .iter()
+                    .map(|(_, words)| words.iter().map(String::as_str).collect())
+                    .collect();
+                let refs: Vec<((i32, i32), &[&str])> = owned
+                    .iter()
+                    .zip(&word_lists)
+                    .map(|((pos, _), words)| (*pos, words.as_slice()))
+                    .collect();
+                let matching = chunks_with_ticket(&refs, tic);
+                if let Some(line) = ticket_reply(tic, &matching) {
+                    let _ = player.tell(host, Text::literal(line));
+                }
                 return;
             }
             if let Some(loc) = &loc {

@@ -266,6 +266,36 @@ if echo "$block" | grep -qx '500, 500'; then
 fi
 echo "chunks far chunk 500, 500 absent as required"
 
+echo "== cu chunks byticket player (carried ticket word) =="
+say "cu chunks byticket player"
+ctl wait 60
+msgs=$(ctl messages 100 | jq -r '.chat[]')
+tblock=$(echo "$msgs" | awk '/^Chunks with .* Ticket$/{if(found) exit; found=1} found{print}')
+theader=$(echo "$tblock" | head -n 1)
+tcensus=$(echo "$tblock" | grep -cE '^-?[0-9]+, -?[0-9]+$' || true)
+echo "byticket header: ${theader:-<silence>}"
+echo "byticket census player lines: $tcensus"
+# SELFTEST inverts the expectation to silence: the run must fail here,
+# naming the observed header, before the faithful leg below.
+if [ "$SELFTEST" = 1 ]; then
+    [ -z "$theader" ] || fail "byticket SELFTEST: expected silence, observed header '$theader'"
+else
+    [ "$theader" = "Chunks with player Ticket" ] \
+        || fail "byticket header: expected 'Chunks with player Ticket', observed '${theader:-<silence>}'"
+    echo "$tblock" | grep -qx '0, 0' \
+        || fail "byticket player reply does not list the player chunk 0, 0"
+    [ "$tcensus" -ge 1 ] || fail "byticket census is zero"
+fi
+
+echo "== cu chunks byticket qqnonsense (silence) =="
+say "cu chunks byticket qqnonsense"
+ctl wait 60
+msgs=$(ctl messages 100 | jq -r '.chat[]')
+if echo "$msgs" | grep -q '^Chunks with qqnonsense Ticket$'; then
+    fail "the nonsense ticket word produced a header (upstream returns silently)"
+fi
+echo "nonsense ticket word silent as required"
+
 echo "== cu chunks bylocation ENTITY_TICKING (faithful status filter) =="
 say "cu chunks bylocation ENTITY_TICKING"
 ctl wait 60
@@ -488,9 +518,15 @@ if [ -n "$CONTROL_GAME" ]; then
         fail "the faithful chunks reply answered on a game without the package"
     fi
     echo "control faithful chunks: no LocationType reply without the package"
+    say "cu chunks byticket player"
+    ctl wait 40
+    if ctl messages 100 | jq -r '.chat[]' | grep -q "^Chunks with player Ticket$"; then
+        fail "the byticket reply answered on a game without the package"
+    fi
+    echo "control byticket: no Ticket reply without the package"
 fi
 
 echo "PASS: callitemclear cleared the End drops after the countdown (cow and Nether control kept), \
-cu e entitydata/find/remove worked on the named sheep (cow kept), the faithful chunks filter listed the player chunk under ENTITY_TICKING and not under FULL, tp refused an unknown dimension \
+cu e entitydata/find/remove worked on the named sheep (cow kept), the faithful chunks filter listed the player chunk under ENTITY_TICKING and not under FULL, byticket player listed it and qqnonsense stayed silent, tp refused an unknown dimension \
 and landed in the Nether, unstuck lifted the buried player, and chunks bylocation listed the \
 caller's chunk first per dimension and dropped it after travel"

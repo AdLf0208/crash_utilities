@@ -1,11 +1,11 @@
-# Package receipt — crashutilities 0.2.4
+# Package receipt — crashutilities 0.2.5
 
 | field | value |
 |---|---|
-| version | `0.2.4` |
+| version | `0.2.5` |
 | file | `crashutilities.hmod` |
-| bytes | 38,984 |
-| sha256 | `92084f4893733d8ca443435ad0041e3f65cb8cdddfad014417936b012feb1030` |
+| bytes | 40,451 |
+| sha256 | `0b4d2ee2459f2df9220a2dc3feafd5aad918e70fa43c6e605133988ab40d4a6d` |
 | source | this tag — the tree here is the source that produced the archive |
 | game | 26.3 |
 | horizon | `7ec3f5b46c2cd06bff377e8080bffef3e7edff19` |
