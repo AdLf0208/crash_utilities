@@ -96,6 +96,9 @@ enum Pending {
         /// `Some(tic)` is upstream's ticket-name filter (`ChunksByTicket`);
         /// mutually exclusive with `loc`.
         tic: Option<String>,
+        /// `true`: `dimension` names the target level (live reads resolve it
+        /// by name instead of via the caller); `false`: caller's level.
+        scoped: bool,
     },
 }
 
@@ -325,6 +328,7 @@ impl Mod {
                         dimension: dimension.to_owned(),
                         loc: None,
                         tic: None,
+                        scoped: false,
                     });
                 }
             }
@@ -340,6 +344,7 @@ impl Mod {
                         dimension: dimension.to_owned(),
                         loc: Some(loc.to_owned()),
                         tic: None,
+                        scoped: false,
                     });
                 }
             }
@@ -355,6 +360,61 @@ impl Mod {
                         dimension: dimension.to_owned(),
                         loc: None,
                         tic: Some(tic.to_owned()),
+                        scoped: false,
+                    });
+                }
+            }
+            Action::ChunksByLocationIn { dimension: target } => {
+                let Some(player) = caller else {
+                    feedback(host, PLAYER_ONLY);
+                    return;
+                };
+                let mut guard = self.state();
+                if let Some(state) = guard.as_mut() {
+                    state.pending.push(Pending::ChunksByLocation {
+                        player,
+                        dimension: target.to_owned(),
+                        loc: None,
+                        tic: None,
+                        scoped: true,
+                    });
+                }
+            }
+            Action::ChunksByLocationWordIn {
+                dimension: target,
+                loc,
+            } => {
+                let Some(player) = caller else {
+                    feedback(host, PLAYER_ONLY);
+                    return;
+                };
+                let mut guard = self.state();
+                if let Some(state) = guard.as_mut() {
+                    state.pending.push(Pending::ChunksByLocation {
+                        player,
+                        dimension: target.to_owned(),
+                        loc: Some(loc.to_owned()),
+                        tic: None,
+                        scoped: true,
+                    });
+                }
+            }
+            Action::ChunksByTicketIn {
+                dimension: target,
+                tic,
+            } => {
+                let Some(player) = caller else {
+                    feedback(host, PLAYER_ONLY);
+                    return;
+                };
+                let mut guard = self.state();
+                if let Some(state) = guard.as_mut() {
+                    state.pending.push(Pending::ChunksByLocation {
+                        player,
+                        dimension: target.to_owned(),
+                        loc: None,
+                        tic: Some(tic.to_owned()),
+                        scoped: true,
                     });
                 }
             }
@@ -612,6 +672,13 @@ fn usages() -> Vec<String> {
         usages.push(format!("{root} chunks bylocation"));
         usages.push(format!("{root} chunks bylocation <loc:word>"));
         usages.push(format!("{root} chunks byticket <tic:word>"));
+        usages.push(format!("{root} chunks <dimension:word> bylocation"));
+        usages.push(format!(
+            "{root} chunks <dimension:word> bylocation <loc:word>"
+        ));
+        usages.push(format!(
+            "{root} chunks <dimension:word> byticket <tic:word>"
+        ));
         usages.push(format!("{root} callitemclear"));
         usages.push(format!(
             "{root} tp <dimension:word> <x:integer> <y:integer> <z:integer>"
@@ -625,22 +692,30 @@ fn usages() -> Vec<String> {
 /// port's only parser (`Action` carries borrowed words, so the line is built
 /// first and parsed from it).
 fn command_line(invocation: &CommandInvocation) -> String {
-    let mut line = invocation.literals.join(" ");
+    // The dispatcher hands literals and arguments separately, so an
+    // interleaved argument (`chunks <dimension> bylocation`) would render
+    // after every literal and misparse (measured in game: the scoped forms
+    // fell through to Usage). Re-insert a `dimension` argument right after
+    // the `chunks` literal; every other argument keeps its trailing place.
+    let mut parts: Vec<String> = invocation.literals.clone();
+    let mut trailing: Vec<String> = Vec::new();
     for argument in &invocation.arguments {
-        match &argument.value {
-            CommandArgumentValue::String(text) => {
-                line.push(' ');
-                line.push_str(text);
-            }
-            CommandArgumentValue::Integer(value) => {
-                line.push(' ');
-                line.push_str(&value.to_string());
-            }
+        let rendered = match &argument.value {
+            CommandArgumentValue::String(text) => text.clone(),
+            CommandArgumentValue::Integer(value) => value.to_string(),
             // The tree declares no other kind.
-            _ => {}
+            _ => continue,
+        };
+        if argument.name == "dimension"
+            && let Some(pos) = parts.iter().position(|literal| literal == "chunks")
+        {
+            parts.insert(pos + 1, rendered);
+            continue;
         }
+        trailing.push(rendered);
     }
-    line
+    parts.extend(trailing);
+    parts.join(" ")
 }
 
 /// Advance one countdown by a tick; `Some` puts it back when it has not finished.
@@ -738,6 +813,7 @@ fn run_pending(host: &mut dyn ServerHost, pending: Pending, chunks: &Mutex<Chunk
             dimension,
             loc,
             tic,
+            scoped,
         } => {
             if player.name(host).is_none() {
                 return;
@@ -748,25 +824,28 @@ fn run_pending(host: &mut dyn ServerHost, pending: Pending, chunks: &Mutex<Chunk
                 // (runtime stays pure). Chunks whose ticket read fails are
                 // skipped, not counted as `no_ticket`. No match at all is
                 // upstream's silent return: nothing is sent.
-                let owned: Vec<((i32, i32), Vec<String>)> = player
-                    .level(host)
-                    .and_then(|level| level.loaded_chunks(host))
-                    .map(|loaded| {
-                        loaded
-                            .iter()
-                            .filter_map(|chunk| {
-                                let pos = chunk.pos();
-                                let words = chunk
-                                    .tickets(host)?
-                                    .iter()
-                                    .filter_map(|ticket| ticket_word(&ticket.kind))
-                                    .map(ToOwned::to_owned)
-                                    .collect();
-                                Some(((pos[0], pos[1]), words))
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let owned: Vec<((i32, i32), Vec<String>)> = (if scoped {
+                    host.level(&dimension)
+                } else {
+                    player.level(host)
+                })
+                .and_then(|level| level.loaded_chunks(host))
+                .map(|loaded| {
+                    loaded
+                        .iter()
+                        .filter_map(|chunk| {
+                            let pos = chunk.pos();
+                            let words = chunk
+                                .tickets(host)?
+                                .iter()
+                                .filter_map(|ticket| ticket_word(&ticket.kind))
+                                .map(ToOwned::to_owned)
+                                .collect();
+                            Some(((pos[0], pos[1]), words))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
                 let word_lists: Vec<Vec<&str>> = owned
                     .iter()
                     .map(|(_, words)| words.iter().map(String::as_str).collect())
@@ -787,27 +866,30 @@ fn run_pending(host: &mut dyn ServerHost, pending: Pending, chunks: &Mutex<Chunk
                 // chunk's full-status word mapped here (runtime stays pure),
                 // filtered by the exact word. No level / no chunks reads as
                 // upstream's header-only reply for an unmatched word.
-                let with_words: Vec<((i32, i32), &'static str)> = player
-                    .level(host)
-                    .and_then(|level| level.loaded_chunks(host))
-                    .map(|loaded| {
-                        loaded
-                            .iter()
-                            .filter_map(|chunk| {
-                                let word = match chunk.full_status(host)? {
-                                    mod_api::FullChunkStatus::Full => "FULL",
-                                    mod_api::FullChunkStatus::BlockTicking => "BLOCK_TICKING",
-                                    mod_api::FullChunkStatus::EntityTicking => "ENTITY_TICKING",
-                                    mod_api::FullChunkStatus::Inaccessible => "INACCESSIBLE",
-                                    // Future variants have no upstream word yet.
-                                    _ => return None,
-                                };
-                                let pos = chunk.pos();
-                                Some(((pos[0], pos[1]), word))
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let with_words: Vec<((i32, i32), &'static str)> = (if scoped {
+                    host.level(&dimension)
+                } else {
+                    player.level(host)
+                })
+                .and_then(|level| level.loaded_chunks(host))
+                .map(|loaded| {
+                    loaded
+                        .iter()
+                        .filter_map(|chunk| {
+                            let word = match chunk.full_status(host)? {
+                                mod_api::FullChunkStatus::Full => "FULL",
+                                mod_api::FullChunkStatus::BlockTicking => "BLOCK_TICKING",
+                                mod_api::FullChunkStatus::EntityTicking => "ENTITY_TICKING",
+                                mod_api::FullChunkStatus::Inaccessible => "INACCESSIBLE",
+                                // Future variants have no upstream word yet.
+                                _ => return None,
+                            };
+                            let pos = chunk.pos();
+                            Some(((pos[0], pos[1]), word))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
                 let matching = chunks_with_location(&with_words, loc);
                 let line = location_reply(loc, &matching);
                 let _ = player.tell(host, Text::literal(line));
@@ -1104,5 +1186,48 @@ mod tests {
         let mut tracked = table();
         forget_world(&mut tracked);
         assert!(tracked.is_empty(), "no stale entity survives a world");
+    }
+
+    #[test]
+    fn command_line_reinserts_the_dimension_argument_after_chunks() {
+        let arg = |name: &str, value: CommandArgumentValue| {
+            mod_api::CommandArgument::new(name.to_owned(), value)
+        };
+        let scoped = CommandInvocation::new(
+            vec![
+                "cu".to_owned(),
+                "chunks".to_owned(),
+                "bylocation".to_owned(),
+            ],
+            vec![
+                arg(
+                    "dimension",
+                    CommandArgumentValue::String("the_nether".to_owned()),
+                ),
+                arg("loc", CommandArgumentValue::String("FULL".to_owned())),
+            ],
+            mod_api::DimensionKey::OVERWORLD,
+            [0.0; 3],
+        );
+        assert_eq!(
+            command_line(&scoped),
+            "cu chunks the_nether bylocation FULL"
+        );
+        // tp's dimension argument stays trailing (no `chunks` literal).
+        let tp = CommandInvocation::new(
+            vec!["cu".to_owned(), "tp".to_owned()],
+            vec![
+                arg(
+                    "dimension",
+                    CommandArgumentValue::String("the_nether".to_owned()),
+                ),
+                arg("x", CommandArgumentValue::Integer(1)),
+                arg("y", CommandArgumentValue::Integer(2)),
+                arg("z", CommandArgumentValue::Integer(3)),
+            ],
+            mod_api::DimensionKey::OVERWORLD,
+            [0.0; 3],
+        );
+        assert_eq!(command_line(&tp), "cu tp the_nether 1 2 3");
     }
 }

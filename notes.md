@@ -137,10 +137,11 @@ The 0.1.0 bundle's plan (historical; the SDK package has no plan — see
 - `i *` (inventory read/remove/open), `memoryCheck`: no APIs
   (other-player inventories, heap sampling).
 - `chunks` forms: the 0.2.3 nearest-first substitute, the 0.2.4 faithful
-  `bylocation <loc>` status filter, and the 0.2.5 faithful
-  `byticket <tic>` ticket filter are implemented; the plain `cu chunks`
-  counts are **not** implemented (`blocked(no-live-counts-scope)` is not
-  claimed — they remain simply unimplemented next-slice material).
+  `bylocation <loc>` status filter, the 0.2.5 faithful `byticket <tic>`
+  ticket filter, and 0.2.6 `<dimension>` scope for all three are
+  implemented; the plain `cu chunks`
+  counts are **not** implemented (`blocked(census-propagation-drift)` —
+  measured in game, see the chunkcounts section).
   `PRIMED`/`PARTIALLYGENERATED` reply header-only and `ender_pearl`/`start`/
   `post_teleport`/`unknown` stay silent at this pin (no live source: see the
   0.2.4/0.2.5 mapping tables).
@@ -1003,3 +1004,159 @@ census composition cannot be made exact (e.g. chunks the two reads
 disagree on), close with the measured disagreement instead of shipping
 counts that contradict the filters. Fits server-only/logic; closes the
 chunks family.
+
+## Plain chunks counts — blocked(census-propagation-drift) (2026-12-15, audit close)
+
+Gate log: `ports/_shared/evidence/crashutilities-chunkcounts/gate.log`.
+Upstream plain form (`LoadedChunksCommand.java:22-33`, census +
+note line `LoadedChunkData.java:115-123`) is cited there; the note line has
+no pin equivalent (SDK grep for its text: 0 hits) but would have been
+printed verbatim.
+
+Verdict: **not landed — `blocked(census-propagation-drift)`**, 0.2.4/0.2.5
+behaviour unchanged. A single-snapshot census implementation was built,
+TDD-green in unit tests (46 passed at its peak, pure composition exact:
+group counts sum to snapshot length), and measured in game twice on
+identical bytes with the same disagreement both times:
+
+- bylocation censuses (same run, stationary player in The End):
+  ENTITY_TICKING 690, FULL 112; byticket player census 65.
+- plain counts snapshot moments later: ENTITY_TICKING **625**,
+  BLOCK_TICKING 104, FULL 112 (exact), ticket census `player: 1` only.
+
+Delta is exactly 65 — the player_simulation set. Between the bylocation
+and counts commands (seconds apart, player stationary, chunk set stable at
+841), the pin's ticket propagation state rebuilt: those 65 chunks' loading
+level dropped ENTITY_TICKING → BLOCK_TICKING and their direct ticket became
+pin-only `player_loading` (unmapped), leaving one `player` ticket at the
+player's own chunk. Cross-command census equality — the only honest proof
+for counts — is therefore not achievable at this pin; a counts reply would
+contradict the bylocation/byticket replies from the same minute.
+Within-snapshot composition itself was exact (groups sum to 841, FULL
+matched), so the block is specifically the propagation snapshot symbol:
+`loaded_chunks`/`full_status`/`tickets` reads have no cross-command
+consistency guarantee (sources rebuild timing in `ticket_levels.rs`).
+
+All counts changes were reverted; the tree rebuilt **byte-identical** to
+published 0.2.5 (40,451 B, sha256
+`0b4d2ee2459f2df9220a2dc3feafd5aad918e70fa43c6e605133988ab40d4a6d`,
+`cmp` against the preserved 0.2.5 build clean; check/fits exit 0 on the
+restored package). Attempt evidence:
+`repin-7ec3f5b/e2e-default-attempt{1-countsblock,2-censusdrift}.log`
+(harness block-parse attempt 1, census-drift attempts on identical bytes);
+canonical PASS/FAIL/COUNTERFACTUAL logs are the restored 0.2.5 legs.
+Re-check at every repin: if a pin guarantees a consistent ticket snapshot
+(or the propagation rebuild cadence becomes observable), the census
+composition in the reverted patch (gate log + git-less diff described
+there) can land behind the same-run equality assert.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-review
+
+## Next slice
+
+Re-check `blocked(census-propagation-drift)` at the next pin before any
+other chunks work: capture bylocation ENTITY_TICKING/FULL censuses and a
+plain-counts probe in one run and compare (the reverted implementation is
+described in the gate log; do not redo it if the numbers still drift).
+Otherwise the next chunks-adjacent gap is `cu chunks <dim>` scope (upstream
+dim argument / all-levels default, `WorldUtils.java:42-56`) for the three
+landed forms — gate on a LevelRef-by-dimension read (`host.level(dim)` +
+parked levels) and prove per-dimension isolation with distinct chunk
+coords per dimension, SELFTEST inverting the dimension expectation.
+
+## Chunks dimension scope (0.2.6, 2026-12-15)
+
+Gate log: `ports/_shared/evidence/crashutilities-chunkdimscope/gate.log`.
+Upstream scope (`WorldUtils.java:42-56`: named dim else all levels, unknown
+dim caught and silently all-levels) and registration tree
+(`LoadedChunksCommand.java:22-33`) are cited there. Plain counts stay
+`blocked(census-propagation-drift)` (re-affirmed, not redone).
+
+Per-form verdicts (pin 7ec3f5b, measured in pin source):
+- Substitute scoped (`cu chunks <dim> bylocation`): tracked `ChunkTable`
+  is keyed by dimension from `chunk_load` events; parked entries persist
+  until close (`level_unload` fires only on close, after chunk unloads),
+  so the scoped read is exact inside the parked window.
+- Faithful bylocation scoped: `host.level(dim)` finds current+parked dims
+  (`native_entity_refs.rs:210`); `loaded_chunks` reads parked worlds
+  (`native_level_world_result`, `native_level_refs.rs:352`); `full_status`
+  is parked-aware (`resident_chunk_ticket_sources`).
+- Byticket scoped: same enumeration; `tickets()` is parked-aware likewise.
+
+Grammar: `cu chunks <dimension:word> bylocation [loc]` /
+`... byticket <tic>` (upstream tree shape: dim argument before the literal).
+The dispatcher's `CommandInvocation` separates literals from named
+arguments, so `command_line()` re-inserts a `dimension` argument after the
+`chunks` literal (measured in game first attempt: scoped forms fell through
+to Usage; unit test `command_line_reinserts_the_dimension_argument_after_chunks`
+pins both scoped and tp rendering). Unknown dimension refuses with the
+tp line `Unknown dimension <word>` (port deviation: upstream silently
+falls back to all levels). No-dim forms unchanged.
+
+### Ladder (forwarded first; released launcher primary per leg)
+
+unit **47 passed** (44 baseline + 2 dim-parse + 1 command_line), clippy
+0 warnings, fmt clean, build ×2 byte-identical, check 0.2.6 exit 0, fits
+`7ec3f5b made for`, verify 1/1 — logs in `repin-7ec3f5b/` (red + attempt
+logs in `evidence/crashutilities-chunkdimscope/`).
+Launcher per leg: forwarded EXIT:7 every attempt (remote Nightly absent);
+local released 0.2.110 attempts 1-2 hit shared-instance contention
+(exit 10, other mods' builds on the shared `e2e` instance — logs kept),
+attempt 3 with `--pin-isolated` succeeded: `native-7ec3f5b-d1d16970b17e`
+(released, no override) for the default/counterfactual legs. Per the
+orchestrator placement correction mid-slice, the SELFTEST leg was
+re-issued **forwarded** (`build-slot.sh e2e`, BUILD_LOCAL unset,
+far-side ensure-export) and failed as designed far-side.
+
+Package: **0.2.6, 41,779 B, sha256
+`6a4535e450f436d85186f9ab19e2f0da61916421b33b46c47726665b798a8677`**
+(after: 0.2.5 was 40,451 B `0b4d2ee2...a6d`). Registry: 0.2.6 verified
+unused on main (gate log addendum).
+
+### In-game proof on the new bytes
+
+- **Default** PASS + EXIT:0 — pre-existing legs exact (substitute 841/first
+  `0, 0`; byticket player 65 + qqnonsense silence; faithful ENTITY 690 /
+  FULL 112 exclusion; callitemclear, tp refusal/Nether, unstuck), plus:
+  inverse scope from the Nether (`cu chunks the_end bylocation
+  ENTITY_TICKING`: header exact, `0, 0` present, nether-only `100, 100`
+  absent); from the End against parked Nether — substitute header
+  `Chunks in minecraft:the_nether: 841 loaded, showing nearest 64`,
+  faithful scoped ENTITY_TICKING census 881 incl. `100, 100`, byticket
+  scoped `Chunks with player Ticket` census 2244 (parked sources frozen;
+  quoted, not asserted exact); `cu chunks nowhere bylocation` →
+  `Unknown dimension nowhere` exact, still in `minecraft:the_end`;
+  CONTROL_GAME silent for scoped forms too. Attempt 1 (command_line
+  rendering defect) kept as `e2e-default-attempt1-commandline.log`.
+- **COUNTERFACTUAL=1** PASS + EXIT:0. **SELFTEST=1** (forwarded far-side
+  after orchestrator correction) FAIL + EXIT:1 —
+  `substitute scoped header: expected dimension minecraft:the_end,
+  observed 'Chunks in minecraft:the_nether: 841 loaded, showing nearest 64'`.
+- Vision: headless, no screenshot claimed.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-review
+
+### Changelog 0.2.6
+
+Adds dimension scope to the chunks forms: /cu chunks <dimension>
+bylocation, /cu chunks <dimension> bylocation <loc> and /cu chunks
+<dimension> byticket <tic> read the named dimension (bare dimension words
+and minecraft: spellings accepted; unknown dimensions refuse with
+Unknown dimension <word>). Scoped reads work against parked dimensions,
+so the Nether can be inspected from the End and vice versa. The
+unscoped forms and all other commands are unchanged and re-proven in game
+on the new bytes, built with the released launcher 0.2.110.
+
+## Next slice
+
+Re-check `blocked(census-propagation-drift)` at the next pin (one run:
+bylocation censuses vs a counts probe; composition described in the
+chunkcounts gate log — do not redo it if numbers still drift). Otherwise
+the remaining chunks gap is upstream's all-levels default (no-dim forms
+currently read the caller's level only): gate a merged multi-level census
+on whether per-level reads with distinct headers can be composed without
+conflating same-coordinate chunks across levels, proving isolation per
+level in game; if merging cannot be made exact, record it as a stated
+deviation and close the chunks family. After chunks, the port's remaining
+gaps are `blockentity *` (re-gate `LevelRef::block_entities` at the then
+pin) and `i *`/`memoryCheck` (no APIs at 7ec3f5b).

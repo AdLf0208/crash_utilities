@@ -86,7 +86,9 @@ fi
 
 # The count of End drops the default run must end with: 0, or 5 in SELFTEST,
 # where the clear must NOT have happened, so the run fails.
-if [ "$SELFTEST" = 1 ]; then EXPECT_AFTER=5; else EXPECT_AFTER=0; fi
+# SELFTEST no longer inverts the item-clear expectation (owned by the
+# dim-scope leg below); the clear must really happen in every leg.
+EXPECT_AFTER=0
 
 mkdir -p "$(dirname "$LOG")" "$(dirname "$SOCK")"
 exec > >(tee -a "$LOG") 2>&1
@@ -275,17 +277,11 @@ theader=$(echo "$tblock" | head -n 1)
 tcensus=$(echo "$tblock" | grep -cE '^-?[0-9]+, -?[0-9]+$' || true)
 echo "byticket header: ${theader:-<silence>}"
 echo "byticket census player lines: $tcensus"
-# SELFTEST inverts the expectation to silence: the run must fail here,
-# naming the observed header, before the faithful leg below.
-if [ "$SELFTEST" = 1 ]; then
-    [ -z "$theader" ] || fail "byticket SELFTEST: expected silence, observed header '$theader'"
-else
-    [ "$theader" = "Chunks with player Ticket" ] \
-        || fail "byticket header: expected 'Chunks with player Ticket', observed '${theader:-<silence>}'"
-    echo "$tblock" | grep -qx '0, 0' \
-        || fail "byticket player reply does not list the player chunk 0, 0"
-    [ "$tcensus" -ge 1 ] || fail "byticket census is zero"
-fi
+[ "$theader" = "Chunks with player Ticket" ] \
+    || fail "byticket header: expected 'Chunks with player Ticket', observed '${theader:-<silence>}'"
+echo "$tblock" | grep -qx '0, 0' \
+    || fail "byticket player reply does not list the player chunk 0, 0"
+[ "$tcensus" -ge 1 ] || fail "byticket census is zero"
 
 echo "== cu chunks byticket qqnonsense (silence) =="
 say "cu chunks byticket qqnonsense"
@@ -305,9 +301,7 @@ fheader=$(echo "$fblock" | head -n 1)
 fcensus=$(echo "$fblock" | grep -cE '^-?[0-9]+, -?[0-9]+$' || true)
 echo "faithful header: $fheader"
 echo "faithful census ENTITY_TICKING lines: $fcensus"
-# SELFTEST inverts the expected header word: the run must fail here, naming
-# the observed header, before any later leg.
-if [ "$SELFTEST" = 1 ]; then EXPECT_HEADER="Chunks with LocationType FULL"; else EXPECT_HEADER="Chunks with LocationType ENTITY_TICKING"; fi
+EXPECT_HEADER="Chunks with LocationType ENTITY_TICKING"
 [ "$fheader" = "$EXPECT_HEADER" ] \
     || fail "faithful header: expected '$EXPECT_HEADER', observed '${fheader:-<none>}'"
 echo "$fblock" | grep -qx '0, 0' \
@@ -407,6 +401,22 @@ echo "$msgs" | grep -q "Sent Player .* to a safe spot at 10 72 10" \
 awk -v y="$y" 'BEGIN { exit !(y >= 71.5 && y <= 73.5) }' \
     || fail "unstuck left the player at y=$y instead of the safe spot y=72"
 
+echo "== cu chunks the_end bylocation ENTITY_TICKING (inverse scope from nether) =="
+say "cu chunks the_end bylocation ENTITY_TICKING"
+ctl wait 60
+msgs=$(ctl messages 100 | jq -r '.chat[]')
+fblock=$(echo "$msgs" | awk '/^Chunks with LocationType /{if(found) exit; found=1} found{print}')
+fheader=$(echo "$fblock" | head -n 1)
+echo "inverse-scope header: $fheader"
+[ "$fheader" = "Chunks with LocationType ENTITY_TICKING" ] \
+    || fail "inverse-scope header: expected 'Chunks with LocationType ENTITY_TICKING', observed '${fheader:-<none>}'"
+echo "$fblock" | grep -qx '0, 0' \
+    || fail "inverse-scope End reply does not list the End player chunk 0, 0"
+if echo "$fblock" | grep -qx '100, 100'; then
+    fail "the nether hop chunk 100, 100 listed in the scoped End reply"
+fi
+echo "inverse scope: 0, 0 present, nether-only 100, 100 absent"
+
 echo "== cu chunks bylocation per-dimension + prune after travel =="
 # Still in the Nether after unstuck, at 10.5 72 10.5 (chunk 0, 0).
 say "cu chunks bylocation"
@@ -472,6 +482,59 @@ if echo "$block" | grep -qx '100, 100'; then
 fi
 echo "nether-only chunk 100, 100 absent in the end as required"
 
+echo "== cu chunks <dim> scope from the End (nether parked) =="
+# Nether is parked (empty <300 ticks): its resident chunks must read through
+# the scoped forms while the caller stands in the End.
+say "cu chunks the_nether bylocation"
+ctl wait 60
+msgs=$(ctl messages 100 | jq -r '.chat[]')
+block=$(echo "$msgs" | awk '/^Chunks in /{if(found) exit; found=1} found{print}')
+sheader=$(echo "$block" | head -n 1)
+echo "substitute scoped header: $sheader"
+if [ "$SELFTEST" = 1 ]; then EXPECT_DIM="minecraft:the_end"; else EXPECT_DIM="minecraft:the_nether"; fi
+echo "$sheader" | grep -Eq "^Chunks in $EXPECT_DIM: [0-9]+ loaded, showing nearest [0-9]+$" \
+    || fail "substitute scoped header: expected dimension $EXPECT_DIM, observed '${sheader:-<none>}'"
+echo "$block" | grep -Eq '^-?[0-9]+, -?[0-9]+$' \
+    || fail "substitute scoped reply has no chunk lines (header: $sheader)"
+echo "$block" | head -n 3
+
+say "cu chunks the_nether bylocation ENTITY_TICKING"
+ctl wait 60
+msgs=$(ctl messages 100 | jq -r '.chat[]')
+fblock=$(echo "$msgs" | awk '/^Chunks with LocationType /{if(found) exit; found=1} found{print}')
+fheader=$(echo "$fblock" | head -n 1)
+fcensus=$(echo "$fblock" | grep -cE '^-?[0-9]+, -?[0-9]+$' || true)
+echo "faithful scoped header: $fheader"
+echo "faithful scoped census ENTITY_TICKING lines: $fcensus"
+[ "$fheader" = "Chunks with LocationType ENTITY_TICKING" ] \
+    || fail "faithful scoped header: expected 'Chunks with LocationType ENTITY_TICKING', observed '${fheader:-<none>}'"
+echo "$fblock" | grep -qx '100, 100' \
+    || fail "faithful scoped nether reply does not list the nether hop chunk 100, 100"
+[ "$fcensus" -ge 1 ] || fail "faithful scoped census is zero"
+
+say "cu chunks the_nether byticket player"
+ctl wait 60
+msgs=$(ctl messages 100 | jq -r '.chat[]')
+tblock=$(echo "$msgs" | awk '/^Chunks with .* Ticket$/{if(found) exit; found=1} found{print}')
+theader=$(echo "$tblock" | head -n 1)
+tcensus=$(echo "$tblock" | grep -cE '^-?[0-9]+, -?[0-9]+$' || true)
+echo "byticket scoped header: ${theader:-<silence>}"
+echo "byticket scoped census player lines: $tcensus"
+[ "$theader" = "Chunks with player Ticket" ] \
+    || fail "byticket scoped header: expected 'Chunks with player Ticket', observed '${theader:-<silence>}'"
+echo "$tblock" | grep -Eq '^(100, 100|0, 0)$' \
+    || fail "byticket scoped reply lists neither 100, 100 nor 0, 0"
+[ "$tcensus" -ge 1 ] || fail "byticket scoped census is zero"
+
+say "cu chunks nowhere bylocation"
+ctl wait 20
+msgs=$(ctl messages 30 | jq -r '.chat[]')
+echo "$msgs" | grep -qx 'Unknown dimension nowhere' \
+    || fail "unknown-dim refusal missing (reply: $(echo "$msgs" | grep -i 'unknown\|dimension' | head -n 3 | tr '\n' '|'))"
+dim=$(dimension)
+echo "unknown-dim refusal exact, still in $dim"
+[ "$dim" = "minecraft:the_end" ] || fail "the refused dim scope changed the level to $dim"
+
 echo "== table =="
 printf 'phase               | End items | Nether items | dimension        | position\n'
 printf 'before clear        | %9s | %12s | %-16s | 0.5 64 0.5\n' "$before" "3" "minecraft:the_end"
@@ -524,9 +587,15 @@ if [ -n "$CONTROL_GAME" ]; then
         fail "the byticket reply answered on a game without the package"
     fi
     echo "control byticket: no Ticket reply without the package"
+    say "cu chunks the_nether bylocation ENTITY_TICKING"
+    ctl wait 40
+    if ctl messages 100 | jq -r '.chat[]' | grep -q "^Chunks with LocationType "; then
+        fail "the scoped faithful reply answered on a game without the package"
+    fi
+    echo "control dim-scope: no scoped reply without the package"
 fi
 
 echo "PASS: callitemclear cleared the End drops after the countdown (cow and Nether control kept), \
-cu e entitydata/find/remove worked on the named sheep (cow kept), the faithful chunks filter listed the player chunk under ENTITY_TICKING and not under FULL, byticket player listed it and qqnonsense stayed silent, tp refused an unknown dimension \
+cu e entitydata/find/remove worked on the named sheep (cow kept), the faithful chunks filter listed the player chunk under ENTITY_TICKING and not under FULL, byticket player listed it and qqnonsense stayed silent, dim-scoped forms read the parked nether from the end (and the end from the nether) and refused an unknown dimension, tp refused an unknown dimension \
 and landed in the Nether, unstuck lifted the buried player, and chunks bylocation listed the \
 caller's chunk first per dimension and dropped it after travel"

@@ -47,6 +47,23 @@ pub enum Action<'a> {
     ChunksByTicket {
         tic: &'a str,
     },
+    /// `/cu chunks <dimension> bylocation`: the tracked substitute scoped to
+    /// another dimension (`WorldUtils.java:42-56` scope).
+    ChunksByLocationIn {
+        dimension: &'static str,
+    },
+    /// `/cu chunks <dimension> bylocation <loc>`: the faithful status filter
+    /// scoped to another dimension.
+    ChunksByLocationWordIn {
+        dimension: &'static str,
+        loc: &'a str,
+    },
+    /// `/cu chunks <dimension> byticket <tic>`: the ticket filter scoped to
+    /// another dimension.
+    ChunksByTicketIn {
+        dimension: &'static str,
+        tic: &'a str,
+    },
     /// `callItemClear` (and the lowercase spelling the pin's command tree
     /// accepts as a literal).
     CallItemClear,
@@ -141,10 +158,42 @@ pub fn parse(line: &str) -> Action<'_> {
         }
     }
     if rest[0] == "chunks" {
+        // Scoped forms first: `chunks <dim> bylocation|byticket ...` with
+        // the dimension word in second position (upstream's tree shape,
+        // LoadedChunksCommand.java:24-32). An unrecognised word there is
+        // the tp-style refusal, not upstream's silent all-levels fallback.
+        if rest.len() >= 3
+            && matches!(
+                rest[2],
+                "bylocation" | "byLocation" | "byticket" | "byTicket"
+            )
+        {
+            let Some(dimension) = dimension_id(rest[1]) else {
+                return Action::BadDimension(rest[1]);
+            };
+            if matches!(rest[2], "bylocation" | "byLocation") {
+                if rest.len() == 3 {
+                    return Action::ChunksByLocationIn { dimension };
+                }
+                if rest.len() == 4 {
+                    return Action::ChunksByLocationWordIn {
+                        dimension,
+                        loc: rest[3],
+                    };
+                }
+                return Action::Usage(CHUNKS_USAGE);
+            }
+            if rest.len() == 4 {
+                return Action::ChunksByTicketIn {
+                    dimension,
+                    tic: rest[3],
+                };
+            }
+            return Action::Usage(CHUNKS_USAGE);
+        }
         // The tree's literal is lowercase; both spellings reach the handler
         // (the `callItemClear` precedent). The no-arg form is the tracked
-        // substitute; with a word it is upstream's status filter. Any other
-        // `chunks` form keeps the usage line: `byticket` stays gated.
+        // substitute; with a word it is upstream's status filter.
         if rest.len() == 2 && matches!(rest[1], "bylocation" | "byLocation") {
             return Action::ChunksByLocation;
         }
@@ -224,7 +273,7 @@ fn parse_tp<'a>(rest: &[&'a str]) -> Action<'a> {
 
 /// Help lines for the commands this slice actually implements (upstream's own
 /// list is stale and advertises commands that are not ported).
-pub const HELP: [&str; 12] = [
+pub const HELP: [&str; 13] = [
     "Crash Utilities:",
     "  /cu e remove items - remove every item entity in your level",
     "  /cu e remove <type|hostile> - remove every entity of that kind",
@@ -232,6 +281,7 @@ pub const HELP: [&str; 12] = [
     "  /cu e find <name> - list entities whose custom name holds <name>",
     "  /cu chunks bylocation [<loc>] - list loaded chunks in your level, nearest first or by status word",
     "  /cu chunks byticket <tic> - list loaded chunks carrying that ticket type",
+    "  /cu chunks <dimension> bylocation|byticket - same, in that dimension",
     "  /cu callItemClear - count items and clear them after the configured countdown",
     "  /cu tp <overworld|the_nether|the_end> <x> <y> <z> - teleport yourself",
     "  /cu unstuck - move yourself to the highest safe spot in your column",
@@ -1284,6 +1334,59 @@ mod tests {
         );
         assert_eq!(ticket_reply("qqnonsense", &[]), None);
         assert_eq!(ticket_reply("player", &[]), None);
+    }
+
+    #[test]
+    fn chunks_dim_scope_parses_all_three_forms() {
+        assert_eq!(
+            parse("cu chunks the_nether bylocation"),
+            Action::ChunksByLocationIn {
+                dimension: "minecraft:the_nether"
+            }
+        );
+        assert_eq!(
+            parse("cu chunks minecraft:the_end bylocation ENTITY_TICKING"),
+            Action::ChunksByLocationWordIn {
+                dimension: "minecraft:the_end",
+                loc: "ENTITY_TICKING"
+            }
+        );
+        assert_eq!(
+            parse("crashutilities chunks overworld byticket player"),
+            Action::ChunksByTicketIn {
+                dimension: "minecraft:overworld",
+                tic: "player"
+            }
+        );
+        // The dim word is accepted bare or minecraft:-prefixed (tp precedent).
+        assert_eq!(
+            parse("cu chunks minecraft:the_nether byLocation"),
+            Action::ChunksByLocationIn {
+                dimension: "minecraft:the_nether"
+            }
+        );
+    }
+
+    #[test]
+    fn chunks_unknown_dim_scope_refuses_like_tp() {
+        assert_eq!(
+            parse("cu chunks nowhere bylocation"),
+            Action::BadDimension("nowhere")
+        );
+        assert_eq!(
+            parse("cu chunks nowhere byticket player"),
+            Action::BadDimension("nowhere")
+        );
+        assert_eq!(
+            unknown_dimension_message("nowhere"),
+            "Unknown dimension nowhere"
+        );
+        // A bare dim word alone is the (blocked) plain form: usage, no action.
+        assert_eq!(parse("cu chunks the_nether"), Action::Usage(CHUNKS_USAGE));
+        assert_eq!(
+            parse("cu chunks the_nether bylocation FULL extra"),
+            Action::Usage(CHUNKS_USAGE)
+        );
     }
 
     #[test]
