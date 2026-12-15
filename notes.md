@@ -136,14 +136,13 @@ The 0.1.0 bundle's plan (historical; the SDK package has no plan — see
 - `blockentity *`: no block-entity enumeration/removal API.
 - `i *` (inventory read/remove/open), `memoryCheck`: no APIs
   (other-player inventories, heap sampling).
-- `chunks byLocation` is implemented as the recorded substitute below
-  (0.2.3, tracked `chunk_load`/`chunk_unload`, nearest-first); the upstream
-  status-word filter (`byLocation <loc>`), the plain `cu chunks` counts and
-  `chunks byTicket` are **not** implemented — the tracked events carry no
-  chunk status or ticket. A live form exists at this pin
-  (`LevelRef::loaded_chunks`, `ChunkRef::full_status`, `ChunkRef::tickets`)
-  and is the next-slice candidate; `byTicket` stays separately gated until
-  its ticket-name mapping is proved.
+- `chunks byLocation` (0.2.3 substitute, nearest-first tracked form) **and**
+  the faithful `cu chunks bylocation <loc>` status filter (0.2.4, live
+  `loaded_chunks` + `full_status`) are implemented; the plain `cu chunks`
+  counts and `chunks byTicket` are **not** implemented (`byTicket` stays
+  separately gated on its ticket-name mapping). `PRIMED` and
+  `PARTIALLYGENERATED` are accepted words that always reply header-only at
+  this pin (no live source: see the 0.2.4 section's mapping table).
 - `tp <player>` / offline playerdata: no playerdata load/save API. Only the
   calling player can be teleported.
 - `unstuck <name>` / overworld spawn: no shared-spawn API; the port's safe-spot
@@ -799,3 +798,111 @@ expected word to FAIL EXIT:1 naming the observed header. If the mapping is
 not honest, close as `blocked(fullstatus-name-mapping)` with the measured
 variant list. Why it fits: server-only/logic tier, same command family, and
 it retires the substitute's deviation with data already at the pin.
+
+## Faithful chunks byLocation <loc> (0.2.4, 2026-12-15)
+
+Gate log: `ports/_shared/evidence/crashutilities-chunksfaithful/gate.log`
+(copy in `repin-7ec3f5b/gate.log`). Upstream forms and the landed substitute
+are cited there with file+line; the mapping measured at pin `7ec3f5b`:
+
+| Upstream word (source) | Pin source (measured) | Verdict |
+|---|---|---|
+| `FULL` (LevelChunk full status, `LoadedChunkData.java:70`) | `FullChunkStatus::Full`, loading level 33 (`native_level_refs.rs:470-477`) | honest 1:1 |
+| `BLOCK_TICKING` (`:70`) | `FullChunkStatus::BlockTicking`, level 32 | honest 1:1 |
+| `ENTITY_TICKING` (`:70`) | `FullChunkStatus::EntityTicking`, level ≤31 | honest 1:1 |
+| `INACCESSIBLE` (`:70`) | `FullChunkStatus::Inaccessible`, level >33 | honest 1:1 |
+| `PRIMED` (chunk == null, `:59`) | holder-only positions absent from `LevelRef::loaded_chunks` (resident-chunk keys only, `native_level_refs.rs:390`); `full_status` None when not loaded | not observable: accepted word, header-only |
+| `PARTIALLYGENERATED` (ProtoChunk, `:83`) | `ChunkRef::status`: "Proto chunks are not exposed"; `ChunkStatus` has only `Full` | not observable: accepted word, header-only |
+| any other word | upstream header-only (`:127-130`) | honest (header-only) |
+
+Implemented minimal subset: `cu chunks bylocation <loc:word>` (both roots,
+level 2) over live chunks of the caller's level (`PlayerRef::level` →
+`LevelRef::loaded_chunks` → per-chunk `full_status` word mapped in glue),
+filtered by exact case-sensitive word in pure `runtime` rules
+(`chunks_with_location`, `location_reply`: upstream header
+`Chunks with LocationType <loc>` + `<x>, <z>` lines, header-only when empty),
+answered at server tick via the same queued `Pending` as the substitute.
+Deviations: per-line clickable tp links upstream (`:137`) are not reproduced
+(single joined literal); order is pin `(x, z)` (upstream HashSet order is
+unspecified); scope is the caller's level (upstream dim arg / all levels not
+implemented). The 0.2.3 no-arg substitute **stays** alongside (published,
+proven; `runtime::parse` distinguishes by argument presence). `byTicket`
+NOT implemented (separately gated on ticket-name mapping); plain
+`cu chunks` counts NOT implemented (out of scope, stated).
+
+### Ladder (forwarded first; released launcher primary for game build)
+
+| step | result | log (`repin-7ec3f5b/`) |
+|---|---|---|
+| unit | **41 passed**, 0 failed (39 baseline + 2 faithful) | `sdk-test.log` (red in evidence/crashutilities-chunksfaithful/sdk-test-red.log) |
+| clippy | exit 0, 0 warnings | `sdk-clippy.log` |
+| fmt | exit 0 | `sdk-fmt.log` |
+| build x2 | byte-identical, cmp clean | `sdk-build1.log`, `sdk-build2.log` |
+| check | 0.2.4 `native-1/7ec3f5b.../e59da909...`, exit 0 | `sdk-check.log` |
+| fits | `7ec3f5b  made for`, exit 0 | `sdk-fits.log` |
+| verify-sdk-package | 1/1 verified, exit 0 | `verify-sdk-package-final.log` |
+
+Launcher per exact leg: forwarded attempt EXIT:7 (remote Nightly not
+7ec3f5b/no MC install, `launcher-build-forwarded.log`); local **released
+0.2.110** build (no override) succeeded — `native-7ec3f5b-0d637b57cbe0`
+carrying 0.2.4 (`launcher-build-released-local.log`). Pin-built override was
+not needed and not used.
+
+Package: **0.2.4, 38,984 B, sha256
+`92084f4893733d8ca443435ad0041e3f65cb8cdddfad014417936b012feb1030`**, 9 entries
+(after: 0.2.3 was 37,582 B `e6eb3eec...b3ca5`). `runtime.rs` sha256
+`5392d38df0a0141d5d8226c41aabf786827fcdfe7606b43f21169ebf4649f4c2`.
+Registry: 0.2.4 verified unused on main (GitLab API in gate log; main lists
+only 0.2.1, 0.2.2/0.2.3 ride retained MRs).
+
+### In-game proof on the new bytes (full scenario, same run)
+
+- **Default** (`e2e-default.log`): PASS + EXIT:0 — substitute legs exact
+  (End 841 header, first `0, 0`, `500, 500` absent; Nether `0, 0`; hop first
+  `100, 100` with `0, 0` gone; back-End isolation), faithful legs:
+  `cu chunks bylocation ENTITY_TICKING` → header
+  `Chunks with LocationType ENTITY_TICKING`, census **689** lines, player
+  chunk `0, 0` present; `cu chunks bylocation FULL` → header
+  `Chunks with LocationType FULL`, census **112** lines, player chunk
+  `0, 0` absent (other-status exclusion). Pre-existing legs exact
+  (entitydata/find/remove, callitemclear 5→0, tp refusal, tp Nether,
+  unstuck); CONTROL_GAME: no `Chunks in` and no `Chunks with LocationType`
+  reply without the package.
+- **COUNTERFACTUAL=1**: PASS + EXIT:0. **SELFTEST=1**: FAIL + EXIT:1 —
+  `faithful header: expected 'Chunks with LocationType FULL', observed
+  'Chunks with LocationType ENTITY_TICKING'` (census 689 quoted before it).
+- Vision: headless, no screenshot claimed.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-review
+
+### Changelog 0.2.4
+
+Adds the faithful /cu chunks bylocation <loc> status filter over live chunks:
+the header is upstream's Chunks with LocationType <loc> and the lines are the
+loaded chunks of your level whose full status is exactly that word (FULL,
+BLOCK_TICKING, ENTITY_TICKING, INACCESSIBLE; PRIMED and PARTIALLYGENERATED
+are accepted but always empty at this pin because no live handle exposes
+them). The nearest-first no-argument form from 0.2.3 stays. byTicket and the
+plain chunks counts remain unimplemented. All previous commands unchanged
+and re-proven in game on the new bytes, built with the released launcher
+0.2.110.
+
+## Next slice
+
+`cu chunks byTicket <tic>` gate — the remaining chunks gap: measure
+`ChunkRef::tickets` kind strings at 7ec3f5b (`ChunkTicket.kind`, kind+level
+sorted, direct tickets only) against upstream ticket names
+(`LoadedChunkData.java:94-109`, `ticket.getType().toString()`, plus the
+`no_ticket` bucket at `:96`), and the reply distinction (byTicket prints its
+header only when a match exists, `:143`). If the kind mapping is honest for
+the vanilla ticket types a player chunk actually carries, implement the
+filter keeping the substitute and bylocation forms, asserting via
+`ctl chat "/cu chunks byticket <word>"` that the exact header
+`Chunks with <word> Ticket` and the player's chunk line appear for a word
+the player chunk provably carries and that a nonsense word prints nothing,
+SELFTEST=1 inverting the word to FAIL EXIT:1 naming the observed reply. If
+the mapping is dishonest (e.g. pin kind names are namespaced controller ids
+with no upstream equivalent for vanilla types), close as
+`blocked(ticket-name-mapping)` with the measured kind list. Fits
+server-only/logic; closes the last chunks
+sub-form.

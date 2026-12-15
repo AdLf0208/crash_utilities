@@ -37,6 +37,11 @@ pub enum Action<'a> {
     /// `/cu chunks bylocation`: the invocation dimension's tracked loaded
     /// chunks, nearest first (see [`ChunkTable`]).
     ChunksByLocation,
+    /// `/cu chunks bylocation <loc>`: upstream's status-word filter over the
+    /// level's live chunks (`LoadedChunksCommand.java:27-29`).
+    ChunksByLocationWord {
+        loc: &'a str,
+    },
     /// `callItemClear` (and the lowercase spelling the pin's command tree
     /// accepts as a literal).
     CallItemClear,
@@ -70,10 +75,9 @@ pub const TP_USAGE: &str = "usage: /cu tp <overworld|the_nether|the_end> <x> <y>
 pub const ENTITY_USAGE: &str =
     "usage: /cu e remove <type|hostile> | /cu e entityData <type> | /cu e find <name>";
 
-/// Usage line for a malformed `/cu chunks …`. The status-word form
-/// (`bylocation <loc>`) and `byticket` are not implemented: the tracked
-/// events carry no chunk status or ticket (see `ChunkTable`).
-pub const CHUNKS_USAGE: &str = "usage: /cu chunks bylocation";
+/// Usage line for a malformed `/cu chunks …`. `byticket` is not implemented
+/// (separately gated); the tracked events carry no ticket (see `ChunkTable`).
+pub const CHUNKS_USAGE: &str = "usage: /cu chunks bylocation [<loc>]";
 
 /// How many nearest chunks `/cu chunks bylocation` prints at most.
 pub const CHUNK_LIST_LIMIT: usize = 64;
@@ -134,10 +138,14 @@ pub fn parse(line: &str) -> Action<'_> {
     }
     if rest[0] == "chunks" {
         // The tree's literal is lowercase; both spellings reach the handler
-        // (the `callItemClear` precedent). Any other `chunks` form keeps the
-        // usage line: the status filter and `byticket` stay gated.
+        // (the `callItemClear` precedent). The no-arg form is the tracked
+        // substitute; with a word it is upstream's status filter. Any other
+        // `chunks` form keeps the usage line: `byticket` stays gated.
         if rest.len() == 2 && matches!(rest[1], "bylocation" | "byLocation") {
             return Action::ChunksByLocation;
+        }
+        if rest.len() == 3 && matches!(rest[1], "bylocation" | "byLocation") {
+            return Action::ChunksByLocationWord { loc: rest[2] };
         }
         return Action::Usage(CHUNKS_USAGE);
     }
@@ -215,7 +223,7 @@ pub const HELP: [&str; 11] = [
     "  /cu e remove <type|hostile> - remove every entity of that kind",
     "  /cu e entityData <type> - print each matching entity's saved NBT",
     "  /cu e find <name> - list entities whose custom name holds <name>",
-    "  /cu chunks bylocation - list loaded chunks in your level, nearest first",
+    "  /cu chunks bylocation [<loc>] - list loaded chunks in your level, nearest first or by status word",
     "  /cu callItemClear - count items and clear them after the configured countdown",
     "  /cu tp <overworld|the_nether|the_end> <x> <y> <z> - teleport yourself",
     "  /cu unstuck - move yourself to the highest safe spot in your column",
@@ -319,6 +327,34 @@ pub fn chunk_line(chunk: (i32, i32)) -> String {
 pub fn chunks_reply(dimension: &str, total: usize, nearest: &[(i32, i32)]) -> String {
     let mut reply = chunks_header(dimension, total, nearest.len());
     for chunk in nearest {
+        reply.push('\n');
+        reply.push_str(&chunk_line(*chunk));
+    }
+    reply
+}
+
+/// The header upstream's `byLocation` reply prints for every word, matched
+/// or not (`LoadedChunkData.java:126`).
+pub fn location_header(loc: &str) -> String {
+    format!("Chunks with LocationType {loc}")
+}
+
+/// The chunks whose status word is exactly `loc` (case-sensitive, upstream's
+/// map-key match at `LoadedChunkData.java:127`), in the caller's order.
+pub fn chunks_with_location(chunks: &[((i32, i32), &str)], loc: &str) -> Vec<(i32, i32)> {
+    chunks
+        .iter()
+        .filter(|(_, word)| *word == loc)
+        .map(|(chunk, _)| *chunk)
+        .collect()
+}
+
+/// Upstream's whole `byLocation` reply as one message: the header, then one
+/// `<x>, <z>` line per matching chunk (header only when nothing matches,
+/// exactly as `LoadedChunkData.java:125-139` prints for an unknown word).
+pub fn location_reply(loc: &str, chunks: &[(i32, i32)]) -> String {
+    let mut reply = location_header(loc);
+    for chunk in chunks {
         reply.push('\n');
         reply.push_str(&chunk_line(*chunk));
     }
@@ -1094,12 +1130,55 @@ mod tests {
             parse("crashutilities chunks bylocation"),
             Action::ChunksByLocation
         );
-        assert_eq!(
-            parse("cu chunks bylocation FULL"),
-            Action::Usage(CHUNKS_USAGE)
-        );
         assert_eq!(parse("cu chunks byticket"), Action::Usage(CHUNKS_USAGE));
         assert_eq!(parse("cu chunks"), Action::Usage(CHUNKS_USAGE));
+    }
+
+    #[test]
+    fn chunks_bylocation_word_parses_and_filters_by_status() {
+        assert_eq!(
+            parse("cu chunks bylocation FULL"),
+            Action::ChunksByLocationWord { loc: "FULL" }
+        );
+        assert_eq!(
+            parse("cu chunks byLocation ENTITY_TICKING"),
+            Action::ChunksByLocationWord {
+                loc: "ENTITY_TICKING"
+            }
+        );
+        assert_eq!(
+            parse("crashutilities chunks bylocation PRIMED"),
+            Action::ChunksByLocationWord { loc: "PRIMED" }
+        );
+        // The filter keeps only exact (case-sensitive) word matches, in the
+        // caller's order; other statuses are excluded.
+        let chunks: &[((i32, i32), &str)] = &[
+            ((0, 0), "ENTITY_TICKING"),
+            ((1, 0), "FULL"),
+            ((0, 1), "ENTITY_TICKING"),
+            ((-2, 3), "BLOCK_TICKING"),
+        ];
+        assert_eq!(
+            chunks_with_location(chunks, "ENTITY_TICKING"),
+            vec![(0, 0), (0, 1)]
+        );
+        assert_eq!(chunks_with_location(chunks, "FULL"), vec![(1, 0)]);
+        assert!(chunks_with_location(chunks, "INACCESSIBLE").is_empty());
+        assert!(chunks_with_location(chunks, "full").is_empty());
+        assert!(chunks_with_location(&[], "FULL").is_empty());
+    }
+
+    #[test]
+    fn chunks_location_reply_is_header_exact_and_header_only_when_empty() {
+        assert_eq!(
+            location_reply("ENTITY_TICKING", &[(0, 0), (0, 1)]),
+            "Chunks with LocationType ENTITY_TICKING\n0, 0\n0, 1"
+        );
+        assert_eq!(
+            location_reply("BOGUS", &[]),
+            "Chunks with LocationType BOGUS"
+        );
+        assert_eq!(location_header("PRIMED"), "Chunks with LocationType PRIMED");
     }
 
     #[test]
@@ -1182,7 +1261,7 @@ mod tests {
             chunks_reply("minecraft:the_end", 841, &[(0, 0), (-1, 0)]),
             "Chunks in minecraft:the_end: 841 loaded, showing nearest 2\n0, 0\n-1, 0"
         );
-        assert_eq!(CHUNKS_USAGE, "usage: /cu chunks bylocation");
+        assert_eq!(CHUNKS_USAGE, "usage: /cu chunks bylocation [<loc>]");
         assert!(
             HELP.iter()
                 .any(|line| line.contains("/cu chunks bylocation"))

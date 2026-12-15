@@ -255,9 +255,8 @@ echo "$msgs" | grep -Eq '^Chunks in minecraft:the_end: [0-9]+ loaded, showing ne
     || fail "missing the chunks header (reply: $(echo "$msgs" | grep -i chunk | head -n 3 | tr '\n' '|'))"
 header_line=$(echo "$msgs" | grep -E '^Chunks in ' | tail -n 1)
 first_chunk=$(echo "$block" | awk 'NR>1 && /^-?[0-9]+, -?[0-9]+$/{print; exit}')
-# SELFTEST inverts the first-chunk expectation: the run must fail here,
-# naming the observed reply, before the item-clear selftest below.
-if [ "$SELFTEST" = 1 ]; then EXPECT_FIRST="999, 999"; else EXPECT_FIRST="0, 0"; fi
+# SELFTEST inverts the faithful leg below, not this substitute leg.
+EXPECT_FIRST="0, 0"
 echo "chunks header: $header_line"
 echo "chunks first: ${first_chunk:-<none>} (expected $EXPECT_FIRST)"
 [ "$first_chunk" = "$EXPECT_FIRST" ] \
@@ -266,6 +265,40 @@ if echo "$block" | grep -qx '500, 500'; then
     fail "the far unloaded chunk 500, 500 was listed"
 fi
 echo "chunks far chunk 500, 500 absent as required"
+
+echo "== cu chunks bylocation ENTITY_TICKING (faithful status filter) =="
+say "cu chunks bylocation ENTITY_TICKING"
+ctl wait 60
+msgs=$(ctl messages 100 | jq -r '.chat[]')
+fblock=$(echo "$msgs" | awk '/^Chunks with LocationType /{if(found) exit; found=1} found{print}')
+fheader=$(echo "$fblock" | head -n 1)
+fcensus=$(echo "$fblock" | grep -cE '^-?[0-9]+, -?[0-9]+$' || true)
+echo "faithful header: $fheader"
+echo "faithful census ENTITY_TICKING lines: $fcensus"
+# SELFTEST inverts the expected header word: the run must fail here, naming
+# the observed header, before any later leg.
+if [ "$SELFTEST" = 1 ]; then EXPECT_HEADER="Chunks with LocationType FULL"; else EXPECT_HEADER="Chunks with LocationType ENTITY_TICKING"; fi
+[ "$fheader" = "$EXPECT_HEADER" ] \
+    || fail "faithful header: expected '$EXPECT_HEADER', observed '${fheader:-<none>}'"
+echo "$fblock" | grep -qx '0, 0' \
+    || fail "faithful ENTITY_TICKING reply does not list the player chunk 0, 0"
+[ "$fcensus" -ge 1 ] || fail "faithful census is zero"
+
+echo "== cu chunks bylocation FULL (other-status exclusion) =="
+say "cu chunks bylocation FULL"
+ctl wait 60
+msgs=$(ctl messages 100 | jq -r '.chat[]')
+fblock=$(echo "$msgs" | awk '/^Chunks with LocationType /{if(found) exit; found=1} found{print}')
+fheader=$(echo "$fblock" | head -n 1)
+fcensus=$(echo "$fblock" | grep -cE '^-?[0-9]+, -?[0-9]+$' || true)
+echo "faithful header: $fheader"
+echo "faithful census FULL lines: $fcensus"
+[ "$fheader" = "Chunks with LocationType FULL" ] \
+    || fail "faithful FULL header: expected 'Chunks with LocationType FULL', observed '${fheader:-<none>}'"
+if echo "$fblock" | grep -qx '0, 0'; then
+    fail "the player chunk 0, 0 listed under FULL (it is ENTITY_TICKING)"
+fi
+echo "player chunk 0, 0 absent under FULL as required"
 
 echo "== cu callitemclear (configured two-second countdown) =="
 say "cu callitemclear"
@@ -449,9 +482,15 @@ if [ -n "$CONTROL_GAME" ]; then
         fail "the chunks list answered on a game without the package"
     fi
     echo "control chunks: no chunks reply without the package"
+    say "cu chunks bylocation ENTITY_TICKING"
+    ctl wait 40
+    if ctl messages 100 | jq -r '.chat[]' | grep -q "^Chunks with LocationType "; then
+        fail "the faithful chunks reply answered on a game without the package"
+    fi
+    echo "control faithful chunks: no LocationType reply without the package"
 fi
 
 echo "PASS: callitemclear cleared the End drops after the countdown (cow and Nether control kept), \
-cu e entitydata/find/remove worked on the named sheep (cow kept), tp refused an unknown dimension \
+cu e entitydata/find/remove worked on the named sheep (cow kept), the faithful chunks filter listed the player chunk under ENTITY_TICKING and not under FULL, tp refused an unknown dimension \
 and landed in the Nether, unstuck lifted the buried player, and chunks bylocation listed the \
 caller's chunk first per dimension and dropped it after travel"

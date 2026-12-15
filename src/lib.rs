@@ -33,12 +33,12 @@ use mod_api::{
 
 use crate::runtime::{
     Action, CHUNK_LIST_LIMIT, ChunkTable, ClearSchedule, ColumnBlock, Config, HELP, ROOTS,
-    already_scheduled_message, chunk_of_block, chunks_reply, clear_schedule, cleared_message,
-    count_message, dimension_bounds, disabled_message, entity_data_message, entity_found_message,
-    kind_matches, no_entities_message, no_safe_spot_message, parse, parse_config, period_ticks,
-    prevented_message, removed_message, safe_spot, short, teleport_failed_message,
-    teleported_message, teleporting_message, title_command, to_toml, unknown_dimension_message,
-    unsticking_message, unstuck_message, warning_message,
+    already_scheduled_message, chunk_of_block, chunks_reply, chunks_with_location, clear_schedule,
+    cleared_message, count_message, dimension_bounds, disabled_message, entity_data_message,
+    entity_found_message, kind_matches, location_reply, no_entities_message, no_safe_spot_message,
+    parse, parse_config, period_ticks, prevented_message, removed_message, safe_spot, short,
+    teleport_failed_message, teleported_message, teleporting_message, title_command, to_toml,
+    unknown_dimension_message, unsticking_message, unstuck_message, warning_message,
 };
 
 /// The mod's id: the config's owner, and the manifest's identity.
@@ -89,6 +89,9 @@ enum Pending {
     ChunksByLocation {
         player: PlayerRef,
         dimension: String,
+        /// `None` is the tracked substitute (nearest-first); `Some(loc)` is
+        /// upstream's status-word filter over live chunks.
+        loc: Option<String>,
     },
 }
 
@@ -316,6 +319,21 @@ impl Mod {
                     state.pending.push(Pending::ChunksByLocation {
                         player,
                         dimension: dimension.to_owned(),
+                        loc: None,
+                    });
+                }
+            }
+            Action::ChunksByLocationWord { loc } => {
+                let Some(player) = caller else {
+                    feedback(host, PLAYER_ONLY);
+                    return;
+                };
+                let mut guard = self.state();
+                if let Some(state) = guard.as_mut() {
+                    state.pending.push(Pending::ChunksByLocation {
+                        player,
+                        dimension: dimension.to_owned(),
+                        loc: Some(loc.to_owned()),
                     });
                 }
             }
@@ -571,6 +589,7 @@ fn usages() -> Vec<String> {
         }
         usages.push(format!("{root} help"));
         usages.push(format!("{root} chunks bylocation"));
+        usages.push(format!("{root} chunks bylocation <loc:word>"));
         usages.push(format!("{root} callitemclear"));
         usages.push(format!(
             "{root} tp <dimension:word> <x:integer> <y:integer> <z:integer>"
@@ -692,8 +711,43 @@ fn run_pending(host: &mut dyn ServerHost, pending: Pending, chunks: &Mutex<Chunk
                 let _ = player.tell(host, Text::literal(line));
             }
         }
-        Pending::ChunksByLocation { player, dimension } => {
+        Pending::ChunksByLocation {
+            player,
+            dimension,
+            loc,
+        } => {
             if player.name(host).is_none() {
+                return;
+            }
+            if let Some(loc) = &loc {
+                // Faithful form: live chunks of the caller's level, each
+                // chunk's full-status word mapped here (runtime stays pure),
+                // filtered by the exact word. No level / no chunks reads as
+                // upstream's header-only reply for an unmatched word.
+                let with_words: Vec<((i32, i32), &'static str)> = player
+                    .level(host)
+                    .and_then(|level| level.loaded_chunks(host))
+                    .map(|loaded| {
+                        loaded
+                            .iter()
+                            .filter_map(|chunk| {
+                                let word = match chunk.full_status(host)? {
+                                    mod_api::FullChunkStatus::Full => "FULL",
+                                    mod_api::FullChunkStatus::BlockTicking => "BLOCK_TICKING",
+                                    mod_api::FullChunkStatus::EntityTicking => "ENTITY_TICKING",
+                                    mod_api::FullChunkStatus::Inaccessible => "INACCESSIBLE",
+                                    // Future variants have no upstream word yet.
+                                    _ => return None,
+                                };
+                                let pos = chunk.pos();
+                                Some(((pos[0], pos[1]), word))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let matching = chunks_with_location(&with_words, loc);
+                let line = location_reply(loc, &matching);
+                let _ = player.tell(host, Text::literal(line));
                 return;
             }
             let Some([x, y, z]) = player.entity().position(host) else {
