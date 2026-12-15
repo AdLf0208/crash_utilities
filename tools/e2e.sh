@@ -268,6 +268,45 @@ if echo "$block" | grep -qx '500, 500'; then
 fi
 echo "chunks far chunk 500, 500 absent as required"
 
+echo "== cu chunks all bylocation (sectioned all-levels) =="
+say "cu chunks all bylocation"
+ctl wait 40
+msgs=$(ctl messages 100 | jq -r '.chat[]')
+ablock=$(ctl messages 5 | jq -r '.chat[0] // empty')
+markers=$(echo "$ablock" | grep -E '^\[[a-z_]+:[a-z_]+\]$' || true)
+echo "all-levels markers: $(echo "$markers" | tr '\n' ' ')"
+second_marker=$(echo "$markers" | sed -n '2p')
+# SELFTEST inverts the expected second section marker: fail naming observed.
+if [ "$SELFTEST" = 1 ]; then EXPECT_SECOND="[minecraft:the_end]"; else EXPECT_SECOND="[minecraft:the_nether]"; fi
+[ "$second_marker" = "$EXPECT_SECOND" ] \
+    || fail "all-levels second section: expected $EXPECT_SECOND, observed '${second_marker:-<none>}' (markers: $(echo "$markers" | tr '\n' ' '))"
+echo "$ablock" | grep -Eq '^Chunks in minecraft:the_nether: [0-9]+ loaded, showing nearest [0-9]+$' \
+    || fail "all-levels reply missing the nether section header"
+echo "$ablock" | grep -Eq '^Chunks in minecraft:the_end: [0-9]+ loaded, showing nearest [0-9]+$' \
+    || fail "all-levels reply missing the end section header"
+echo "$ablock" | head -n 12
+
+echo "== cu chunks all bylocation ENTITY_TICKING (same coord in two sections) =="
+say "cu chunks all bylocation ENTITY_TICKING"
+ctl wait 40
+msgs=$(ctl messages 100 | jq -r '.chat[]')
+ablock=$(ctl messages 5 | jq -r '.chat[0] // empty')
+aheaders=$(echo "$ablock" | grep -c '^Chunks with LocationType ENTITY_TICKING$' || true)
+same_coord=$(echo "$ablock" | grep -cx '0, 0' || true)
+echo "all-levels faithful headers: $aheaders, '0, 0' lines: $same_coord"
+[ "$aheaders" -eq 3 ] || fail "all-levels faithful: expected 3 section headers, observed $aheaders"
+[ "$same_coord" -eq 2 ] || fail "all-levels faithful: expected the shared coordinate 0, 0 in exactly 2 sections, observed $same_coord"
+
+echo "== cu chunks all byticket player (sectioned) =="
+say "cu chunks all byticket player"
+ctl wait 40
+msgs=$(ctl messages 100 | jq -r '.chat[]')
+ablock=$(ctl messages 5 | jq -r '.chat[0] // empty')
+atickets=$(echo "$ablock" | grep -c '^Chunks with player Ticket$' || true)
+echo "all-levels byticket headers: $atickets"
+[ "$atickets" -ge 1 ] || fail "all-levels byticket: no player Ticket header in any section"
+echo "$ablock" | grep -qx '0, 0' || fail "all-levels byticket reply does not list 0, 0 in any section"
+
 echo "== cu chunks byticket player (carried ticket word) =="
 say "cu chunks byticket player"
 ctl wait 60
@@ -593,9 +632,15 @@ if [ -n "$CONTROL_GAME" ]; then
         fail "the scoped faithful reply answered on a game without the package"
     fi
     echo "control dim-scope: no scoped reply without the package"
+    say "cu chunks all bylocation ENTITY_TICKING"
+    ctl wait 40
+    if ctl messages 100 | jq -r '.chat[]' | grep -q '^\[minecraft:'; then
+        fail "the all-levels reply answered on a game without the package"
+    fi
+    echo "control all-levels: no section markers without the package"
 fi
 
 echo "PASS: callitemclear cleared the End drops after the countdown (cow and Nether control kept), \
-cu e entitydata/find/remove worked on the named sheep (cow kept), the faithful chunks filter listed the player chunk under ENTITY_TICKING and not under FULL, byticket player listed it and qqnonsense stayed silent, dim-scoped forms read the parked nether from the end (and the end from the nether) and refused an unknown dimension, tp refused an unknown dimension \
+cu e entitydata/find/remove worked on the named sheep (cow kept), the faithful chunks filter listed the player chunk under ENTITY_TICKING and not under FULL, byticket player listed it and qqnonsense stayed silent, dim-scoped forms read the parked nether from the end (and the end from the nether) and refused an unknown dimension, all-levels forms sectioned every level with the shared coordinate in both sections, tp refused an unknown dimension \
 and landed in the Nether, unstuck lifted the buried player, and chunks bylocation listed the \
 caller's chunk first per dimension and dropped it after travel"

@@ -64,6 +64,17 @@ pub enum Action<'a> {
         dimension: &'static str,
         tic: &'a str,
     },
+    /// `/cu chunks all bylocation`: the tracked substitute over every level,
+    /// sectioned per level (see [`level_sections`]).
+    ChunksByLocationAll,
+    /// `/cu chunks all bylocation <loc>`: the status filter over every level.
+    ChunksByLocationWordAll {
+        loc: &'a str,
+    },
+    /// `/cu chunks all byticket <tic>`: the ticket filter over every level.
+    ChunksByTicketAll {
+        tic: &'a str,
+    },
     /// `callItemClear` (and the lowercase spelling the pin's command tree
     /// accepts as a literal).
     CallItemClear,
@@ -158,6 +169,29 @@ pub fn parse(line: &str) -> Action<'_> {
         }
     }
     if rest[0] == "chunks" {
+        // All-levels forms: `chunks all bylocation|byticket ...` (the dim
+        // word is the literal `all`, checked before the scoped branch).
+        if rest.len() >= 3
+            && rest[1] == "all"
+            && matches!(
+                rest[2],
+                "bylocation" | "byLocation" | "byticket" | "byTicket"
+            )
+        {
+            if matches!(rest[2], "bylocation" | "byLocation") {
+                if rest.len() == 3 {
+                    return Action::ChunksByLocationAll;
+                }
+                if rest.len() == 4 {
+                    return Action::ChunksByLocationWordAll { loc: rest[3] };
+                }
+                return Action::Usage(CHUNKS_USAGE);
+            }
+            if rest.len() == 4 {
+                return Action::ChunksByTicketAll { tic: rest[3] };
+            }
+            return Action::Usage(CHUNKS_USAGE);
+        }
         // Scoped forms first: `chunks <dim> bylocation|byticket ...` with
         // the dimension word in second position (upstream's tree shape,
         // LoadedChunksCommand.java:24-32). An unrecognised word there is
@@ -273,7 +307,7 @@ fn parse_tp<'a>(rest: &[&'a str]) -> Action<'a> {
 
 /// Help lines for the commands this slice actually implements (upstream's own
 /// list is stale and advertises commands that are not ported).
-pub const HELP: [&str; 13] = [
+pub const HELP: [&str; 14] = [
     "Crash Utilities:",
     "  /cu e remove items - remove every item entity in your level",
     "  /cu e remove <type|hostile> - remove every entity of that kind",
@@ -282,6 +316,7 @@ pub const HELP: [&str; 13] = [
     "  /cu chunks bylocation [<loc>] - list loaded chunks in your level, nearest first or by status word",
     "  /cu chunks byticket <tic> - list loaded chunks carrying that ticket type",
     "  /cu chunks <dimension> bylocation|byticket - same, in that dimension",
+    "  /cu chunks all bylocation [<loc>]|byticket <tic> - same, in every dimension",
     "  /cu callItemClear - count items and clear them after the configured countdown",
     "  /cu tp <overworld|the_nether|the_end> <x> <y> <z> - teleport yourself",
     "  /cu unstuck - move yourself to the highest safe spot in your column",
@@ -441,6 +476,27 @@ pub fn chunks_with_ticket(chunks: &[((i32, i32), &[&str])], tic: &str) -> Vec<(i
 /// Upstream's whole `byTicket` reply as one message (`LoadedChunkData.java:
 /// 141-146`): the header plus one `<x>, <z>` line per match — or `None` when
 /// nothing matches, upstream's silent return (`:143`).
+/// Join per-level reply bodies into one all-levels message: a
+/// `[<dimension>]` marker per level, then that level's own reply body
+/// verbatim (nothing for a silent level). The same coordinate in two
+/// levels therefore appears in both sections — upstream's merged maps
+/// (`LoadedChunkData.java:23-27`) would conflate it into one entry; the
+/// sectioned form is this port's recorded no-conflation composition.
+pub fn level_sections(sections: &[(&str, Option<&str>)]) -> String {
+    let mut joined = String::new();
+    for (dimension, body) in sections {
+        if !joined.is_empty() {
+            joined.push('\n');
+        }
+        joined.push_str(&format!("[{dimension}]"));
+        if let Some(body) = body {
+            joined.push('\n');
+            joined.push_str(body);
+        }
+    }
+    joined
+}
+
 pub fn ticket_reply(tic: &str, chunks: &[(i32, i32)]) -> Option<String> {
     if chunks.is_empty() {
         return None;
@@ -1387,6 +1443,46 @@ mod tests {
             parse("cu chunks the_nether bylocation FULL extra"),
             Action::Usage(CHUNKS_USAGE)
         );
+    }
+
+    #[test]
+    fn chunks_all_levels_forms_parse() {
+        assert_eq!(
+            parse("cu chunks all bylocation"),
+            Action::ChunksByLocationAll
+        );
+        assert_eq!(
+            parse("cu chunks all byLocation ENTITY_TICKING"),
+            Action::ChunksByLocationWordAll {
+                loc: "ENTITY_TICKING"
+            }
+        );
+        assert_eq!(
+            parse("crashutilities chunks all byticket player"),
+            Action::ChunksByTicketAll { tic: "player" }
+        );
+        assert_eq!(parse("cu chunks all"), Action::Usage(CHUNKS_USAGE));
+        assert_eq!(parse("cu chunks all byticket"), Action::Usage(CHUNKS_USAGE));
+    }
+
+    #[test]
+    fn level_sections_attribute_each_level_without_conflation() {
+        // The same coordinate staged in two levels appears in BOTH sections.
+        let sections: &[(&str, Option<&str>)] = &[
+            ("minecraft:overworld", None),
+            (
+                "minecraft:the_nether",
+                Some("Chunks with player Ticket\n0, 0"),
+            ),
+            ("minecraft:the_end", Some("Chunks with player Ticket\n0, 0")),
+        ];
+        assert_eq!(
+            level_sections(sections),
+            "[minecraft:overworld]\n[minecraft:the_nether]\nChunks with \
+             player Ticket\n0, 0\n[minecraft:the_end]\nChunks with player \
+             Ticket\n0, 0"
+        );
+        assert_eq!(level_sections(&[]), "");
     }
 
     #[test]

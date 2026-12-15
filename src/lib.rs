@@ -32,11 +32,11 @@ use mod_api::{
 };
 
 use crate::runtime::{
-    Action, CHUNK_LIST_LIMIT, ChunkTable, ClearSchedule, ColumnBlock, Config, HELP, ROOTS,
-    already_scheduled_message, chunk_of_block, chunks_reply, chunks_with_location,
+    Action, CHUNK_LIST_LIMIT, ChunkTable, ClearSchedule, ColumnBlock, Config, DIMENSIONS, HELP,
+    ROOTS, already_scheduled_message, chunk_of_block, chunks_reply, chunks_with_location,
     chunks_with_ticket, clear_schedule, cleared_message, count_message, dimension_bounds,
-    disabled_message, entity_data_message, entity_found_message, kind_matches, location_reply,
-    no_entities_message, no_safe_spot_message, parse, parse_config, period_ticks,
+    disabled_message, entity_data_message, entity_found_message, kind_matches, level_sections,
+    location_reply, no_entities_message, no_safe_spot_message, parse, parse_config, period_ticks,
     prevented_message, removed_message, safe_spot, short, teleport_failed_message,
     teleported_message, teleporting_message, ticket_reply, ticket_word, title_command, to_toml,
     unknown_dimension_message, unsticking_message, unstuck_message, warning_message,
@@ -99,6 +99,8 @@ enum Pending {
         /// `true`: `dimension` names the target level (live reads resolve it
         /// by name instead of via the caller); `false`: caller's level.
         scoped: bool,
+        /// `true`: answer per level for every dimension, sectioned.
+        all_levels: bool,
     },
 }
 
@@ -329,6 +331,7 @@ impl Mod {
                         loc: None,
                         tic: None,
                         scoped: false,
+                        all_levels: false,
                     });
                 }
             }
@@ -345,6 +348,7 @@ impl Mod {
                         loc: Some(loc.to_owned()),
                         tic: None,
                         scoped: false,
+                        all_levels: false,
                     });
                 }
             }
@@ -361,6 +365,7 @@ impl Mod {
                         loc: None,
                         tic: Some(tic.to_owned()),
                         scoped: false,
+                        all_levels: false,
                     });
                 }
             }
@@ -377,6 +382,7 @@ impl Mod {
                         loc: None,
                         tic: None,
                         scoped: true,
+                        all_levels: false,
                     });
                 }
             }
@@ -396,6 +402,7 @@ impl Mod {
                         loc: Some(loc.to_owned()),
                         tic: None,
                         scoped: true,
+                        all_levels: false,
                     });
                 }
             }
@@ -415,6 +422,58 @@ impl Mod {
                         loc: None,
                         tic: Some(tic.to_owned()),
                         scoped: true,
+                        all_levels: false,
+                    });
+                }
+            }
+            Action::ChunksByLocationAll => {
+                let Some(player) = caller else {
+                    feedback(host, PLAYER_ONLY);
+                    return;
+                };
+                let mut guard = self.state();
+                if let Some(state) = guard.as_mut() {
+                    state.pending.push(Pending::ChunksByLocation {
+                        player,
+                        dimension: dimension.to_owned(),
+                        loc: None,
+                        tic: None,
+                        scoped: false,
+                        all_levels: true,
+                    });
+                }
+            }
+            Action::ChunksByLocationWordAll { loc } => {
+                let Some(player) = caller else {
+                    feedback(host, PLAYER_ONLY);
+                    return;
+                };
+                let mut guard = self.state();
+                if let Some(state) = guard.as_mut() {
+                    state.pending.push(Pending::ChunksByLocation {
+                        player,
+                        dimension: dimension.to_owned(),
+                        loc: Some(loc.to_owned()),
+                        tic: None,
+                        scoped: false,
+                        all_levels: true,
+                    });
+                }
+            }
+            Action::ChunksByTicketAll { tic } => {
+                let Some(player) = caller else {
+                    feedback(host, PLAYER_ONLY);
+                    return;
+                };
+                let mut guard = self.state();
+                if let Some(state) = guard.as_mut() {
+                    state.pending.push(Pending::ChunksByLocation {
+                        player,
+                        dimension: dimension.to_owned(),
+                        loc: None,
+                        tic: Some(tic.to_owned()),
+                        scoped: false,
+                        all_levels: true,
                     });
                 }
             }
@@ -672,6 +731,9 @@ fn usages() -> Vec<String> {
         usages.push(format!("{root} chunks bylocation"));
         usages.push(format!("{root} chunks bylocation <loc:word>"));
         usages.push(format!("{root} chunks byticket <tic:word>"));
+        usages.push(format!("{root} chunks all bylocation"));
+        usages.push(format!("{root} chunks all bylocation <loc:word>"));
+        usages.push(format!("{root} chunks all byticket <tic:word>"));
         usages.push(format!("{root} chunks <dimension:word> bylocation"));
         usages.push(format!(
             "{root} chunks <dimension:word> bylocation <loc:word>"
@@ -751,6 +813,18 @@ fn advance_countdown(host: &mut dyn ServerHost, mut countdown: Countdown) -> Opt
     Some(countdown)
 }
 
+/// The upstream status word for one chunk's full status, or `None` when the
+/// read fails or a future variant has no upstream word yet.
+fn status_word(chunk: &mod_api::ChunkRef, host: &mut dyn ServerHost) -> Option<&'static str> {
+    Some(match chunk.full_status(host)? {
+        mod_api::FullChunkStatus::Full => "FULL",
+        mod_api::FullChunkStatus::BlockTicking => "BLOCK_TICKING",
+        mod_api::FullChunkStatus::EntityTicking => "ENTITY_TICKING",
+        mod_api::FullChunkStatus::Inaccessible => "INACCESSIBLE",
+        _ => return None,
+    })
+}
+
 /// Run one queued self-teleport. A player who logged off in between is skipped.
 fn run_pending(host: &mut dyn ServerHost, pending: Pending, chunks: &Mutex<ChunkTable>) {
     match pending {
@@ -814,8 +888,92 @@ fn run_pending(host: &mut dyn ServerHost, pending: Pending, chunks: &Mutex<Chunk
             loc,
             tic,
             scoped,
+            all_levels,
         } => {
             if player.name(host).is_none() {
+                return;
+            }
+            if all_levels {
+                // Sectioned per-level composition: each level read with the
+                // same proven route as its scoped form, joined by markers
+                // so a coordinate in two levels stays attributed to both.
+                let sections: Vec<(&str, String)> = DIMENSIONS
+                    .iter()
+                    .map(|(_, id)| (*id, String::new()))
+                    .collect();
+                let mut bodies: Vec<Option<String>> = Vec::new();
+                if let Some(tic) = &tic {
+                    for (_, id) in DIMENSIONS {
+                        let body = host.level(id).and_then(|level| {
+                            let loaded = level.loaded_chunks(host)?;
+                            let owned: Vec<((i32, i32), Vec<String>)> = loaded
+                                .iter()
+                                .filter_map(|chunk| {
+                                    let pos = chunk.pos();
+                                    let words = chunk
+                                        .tickets(host)?
+                                        .iter()
+                                        .filter_map(|ticket| ticket_word(&ticket.kind))
+                                        .map(ToOwned::to_owned)
+                                        .collect();
+                                    Some(((pos[0], pos[1]), words))
+                                })
+                                .collect();
+                            let word_lists: Vec<Vec<&str>> = owned
+                                .iter()
+                                .map(|(_, words)| words.iter().map(String::as_str).collect())
+                                .collect();
+                            let refs: Vec<((i32, i32), &[&str])> = owned
+                                .iter()
+                                .zip(&word_lists)
+                                .map(|((pos, _), words)| (*pos, words.as_slice()))
+                                .collect();
+                            ticket_reply(tic, &chunks_with_ticket(&refs, tic))
+                        });
+                        bodies.push(body);
+                    }
+                } else if let Some(loc) = &loc {
+                    for (_, id) in DIMENSIONS {
+                        let with_words: Vec<((i32, i32), &'static str)> = host
+                            .level(id)
+                            .and_then(|level| level.loaded_chunks(host))
+                            .map(|loaded| {
+                                loaded
+                                    .iter()
+                                    .filter_map(|chunk| {
+                                        let word = status_word(chunk, host)?;
+                                        let pos = chunk.pos();
+                                        Some(((pos[0], pos[1]), word))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        bodies.push(Some(location_reply(
+                            loc,
+                            &chunks_with_location(&with_words, loc),
+                        )));
+                    }
+                } else {
+                    let Some([x, y, z]) = player.entity().position(host) else {
+                        return;
+                    };
+                    let origin =
+                        chunk_of_block([x.floor() as i32, y.floor() as i32, z.floor() as i32]);
+                    let table = chunks
+                        .lock()
+                        .expect("the crashutilities chunk table is held for one short step");
+                    for (_, id) in DIMENSIONS {
+                        let total = table.loaded_count(id);
+                        let nearest = table.nearest(id, origin, CHUNK_LIST_LIMIT);
+                        bodies.push(Some(chunks_reply(id, total, &nearest)));
+                    }
+                }
+                let refs: Vec<(&str, Option<&str>)> = sections
+                    .iter()
+                    .zip(&bodies)
+                    .map(|((id, _), body)| (*id, body.as_deref()))
+                    .collect();
+                let _ = player.tell(host, Text::literal(level_sections(&refs)));
                 return;
             }
             if let Some(tic) = &tic {

@@ -139,7 +139,8 @@ The 0.1.0 bundle's plan (historical; the SDK package has no plan — see
 - `chunks` forms: the 0.2.3 nearest-first substitute, the 0.2.4 faithful
   `bylocation <loc>` status filter, the 0.2.5 faithful `byticket <tic>`
   ticket filter, and 0.2.6 `<dimension>` scope for all three are
-  implemented; the plain `cu chunks`
+  implemented, plus 0.2.7 sectioned `all` forms for all three; the plain
+  `cu chunks`
   counts are **not** implemented (`blocked(census-propagation-drift)` —
   measured in game, see the chunkcounts section).
   `PRIMED`/`PARTIALLYGENERATED` reply header-only and `ender_pearl`/`start`/
@@ -1160,3 +1161,94 @@ level in game; if merging cannot be made exact, record it as a stated
 deviation and close the chunks family. After chunks, the port's remaining
 gaps are `blockentity *` (re-gate `LevelRef::block_entities` at the then
 pin) and `i *`/`memoryCheck` (no APIs at 7ec3f5b).
+
+## Chunks all-levels scope (0.2.7, 2026-12-15)
+
+Gate log: `ports/_shared/evidence/crashutilities-alllevels/gate.log`.
+Upstream all-levels default (`WorldUtils.java:42-56`: no dim argument →
+ALL levels; merged maps in `LoadedChunkData` conflate same coordinates
+across levels by design) is cited there against the landed scoped
+composition. Verdict: **expressible without conflation** as additive
+sectioned forms — the unscoped (caller-level) and scoped forms are
+unchanged; new `cu chunks all bylocation [loc]` / `cu chunks all byticket
+<tic>` reply with one `[<dimension>]`-sectioned block per level
+(overworld, the_nether, the_end), each section exactly that level's scoped
+reply (substitute header+nearest, faithful header-only when closed,
+byticket silence as a bare marker). Deviation recorded: upstream merges
+into one unattributed set; sectioning is this port's no-conflation
+composition. Pure rule: `runtime::level_sections` (same coordinate in two
+levels retained in both sections — unit-pinned).
+
+Census-drift re-check row: `blocked(census-propagation-drift)` stands at
+this pin (ENTITY 690→625 Δ65 measured in the counts slice, FULL exact).
+Re-check due at the NEXT pin with one bylocation-vs-counts probe run;
+do not redo the counts composition if drift persists. This slice did not
+run that probe (gate proved it is not the composition blocker here:
+per-level reads are the proven scoped reads).
+
+### Ladder (forwarded first via build-slot e2e/run; released launcher primary)
+
+unit **49 passed** (47 baseline + 2 all-levels parse/section), clippy
+0 warnings, fmt clean, build ×2 byte-identical, check 0.2.7 exit 0, fits
+`7ec3f5b made for`, verify 1/1 — logs in `repin-7ec3f5b/` (red in
+`evidence/crashutilities-alllevels/sdk-test-red.log`).
+Launcher per leg: forwarded e2e legs built the game far-side via
+ensure-export (released 0.2.110; slot logs show the far-side ctl shim);
+no pin-built override was used this slice.
+
+Package: **0.2.7, 43,367 B, sha256
+`d2efb1dc2d10ece290cd2c442a91c93719a54b963f6b36b309f75b3a1c93378b`**
+(after: 0.2.6 was 41,779 B `6a4535e4...8677`). `runtime.rs` sha256
+`3d6b19869412a20ebf003e98fc8d245dd7e15bbc85b5e9d36a0afb04ba76ca75`.
+Registry: 0.2.7 verified unused on main (gate log addendum).
+
+### In-game proof on the new bytes (forwarded legs)
+
+- **Default** PASS + EXIT:0 — all prior legs exact (substitute 841;
+  byticket player 65 + qqnonsense silence; faithful 690/112; scoped legs
+  881/2244 parked readings), plus all-levels: markers
+  `[minecraft:overworld] [minecraft:the_nether] [minecraft:the_end]` in
+  order; faithful section headers ×3 with the shared coordinate `0, 0`
+  in exactly 2 sections (nether+end — honest same-coordinate staging,
+  no conflation); byticket sections ≥1 header with `0, 0` listed;
+  CONTROL_GAME silent for all-levels forms. Attempts 1 (entitydata
+  far-side timing flake) and 2 (harness block extraction) kept named.
+- **COUNTERFACTUAL=1** PASS + EXIT:0 (forwarded). **SELFTEST=1**
+  (forwarded) FAIL + EXIT:1 — `all-levels second section: expected
+  [minecraft:the_end], observed '[minecraft:the_nether]' (markers:
+  [minecraft:overworld] [minecraft:the_nether] [minecraft:the_end])`.
+- Vision: headless, no screenshot claimed.
+
+Artefact cleanup (owner ruling 2026-12-15): after legs recorded, deleted
+this slice's local export cache and native build dirs and the forwarded
+remote export/native build used by the forwarded legs (paths+sizes in
+the slice report); slot caches, Nightly/SDK channels, delivered .hmod
+and evidence untouched.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-review
+
+### Changelog 0.2.7
+
+Adds all-levels forms /cu chunks all bylocation [<loc>] and /cu chunks all
+byticket <tic>: the reply is sectioned per level (overworld, nether, end),
+each section exactly that level's scoped reply, so a chunk coordinate
+present in two levels is attributed to both instead of merging into one
+unattributed list as upstream does. Closed dimensions contribute their
+header-only (or silent, for byticket) section honestly. The caller-level
+and dimension-scoped forms are unchanged. All previous commands unchanged
+and re-proven in game on the new bytes, built with the released launcher
+0.2.110.
+
+## Next slice
+
+Re-check `blocked(census-propagation-drift)` at the next pin first (one
+bylocation-vs-counts probe run; composition described in the chunkcounts
+gate log — do not redo it if drift persists). Otherwise re-gate
+`blockentity *` at the then-current pin: `LevelRef::block_entities` exists
+at 7ec3f5b (measured during the dim-scope gate screening: box-range
+enumeration + `remove_block_entity`), so the slice is: gate the
+`BlockEntityAt` payload (type id/pos fields in generated api), then
+implement `cu blockentity find` (box around caller, parsed type+pos lines)
+and deletion only if the removal surface proves exact, with SELFTEST
+inverting the found count. Fits server-only/logic; closes the last
+`s` gap family after chunks.
