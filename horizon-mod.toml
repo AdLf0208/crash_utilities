@@ -10,8 +10,8 @@ id = "crashutilities"
 name = "Crash Utilities"
 # The port's own version, not upstream's 9.0.4: a resubmission is always a new version (the
 # retired .hnmod bundle was 0.1.0).
-version = "0.2.7"
-description = """Server-admin housekeeping commands for Horizon, from Crash Utilities 9.0.4: count and clear the world's ground items on a configured countdown, remove or dump entities by type, group or name, teleport yourself across dimensions, and get yourself out of a block. Every command sits under the roots /cu and /crashutilities at permission level 2. The inventory, chunk, block-entity and memory readout commands of the original are not ported (the API surface for them does not exist here)."""
+version = "0.2.12"
+description = """Server-admin housekeeping commands for Horizon, from Crash Utilities 9.0.4: count and clear the world's ground items on a configured countdown, remove or dump entities by type, group or name, teleport yourself across dimensions, and get yourself out of a block. Every command sits under the roots /cu and /crashutilities at permission level 2. Chunk and block-entity readouts, inventory read/remove and copied other-player inventory/ender-chest menus are ported; the memory readout is not (no heap API here)."""
 authors = ["Darkere (upstream)", "Horizon native mod contributors"]
 # A native mod: Rust in src/, compiled by the launcher against the game build [native] pins.
 # The id is the resource namespace and the only identity: Cargo's package name and version

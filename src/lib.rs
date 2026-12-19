@@ -26,19 +26,25 @@ use std::sync::{Mutex, MutexGuard};
 use mod_api::{
     self, BlockShapeKind, ChunkLoadEvent, ChunkUnloadEvent, Command, CommandArgumentValue,
     CommandInvocation, CommandSource, ConfigKind, ConfigLoadingEvent, ConfigReloadingEvent,
-    EntityRef, EntityTickListenedEvent, EntityTickPreEvent, Flow, Hooks, HostSide, MobCategory,
+    EntityRef, EntityTickListenedEvent, EntityTickPreEvent, Flow, Hooks, HostSide, HostTransaction,
+    ItemPlace, ItemStack, MenuClickedEvent, MenuClosedEvent, MenuRef, MenuReplace, MobCategory,
     PlayerRef, RegisterCommandsEvent, RegisterConfigsEvent, RunModCommandEvent,
     ServerAboutToStartEvent, ServerHost, ServerTickEvent, ServerTickPhase, Tag, Text,
 };
 
 use crate::runtime::{
     Action, CHUNK_LIST_LIMIT, ChunkTable, ClearSchedule, ColumnBlock, Config, DIMENSIONS, HELP,
-    ROOTS, already_scheduled_message, chunk_of_block, chunks_reply, chunks_with_location,
-    chunks_with_ticket, clear_schedule, cleared_message, count_message, dimension_bounds,
-    disabled_message, entity_data_message, entity_found_message, kind_matches, level_sections,
-    location_reply, no_entities_message, no_safe_spot_message, parse, parse_config, period_ticks,
-    prevented_message, removed_message, safe_spot, short, teleport_failed_message,
-    teleported_message, teleporting_message, ticket_reply, ticket_word, title_command, to_toml,
+    ROOTS, already_scheduled_message, be_census, be_census_reply, be_find_reply,
+    cannot_find_player_message, cannot_load_player_message, chunk_box, chunk_of_block,
+    chunks_reply, chunks_with_location, chunks_with_ticket, clear_schedule, cleared_message,
+    count_message, dimension_bounds, disabled_message, entity_data_message, entity_found_message,
+    inventory_read_reply, inventory_remove_failed_message, inventory_removed_message,
+    inventory_slot_number, kind_matches, level_sections, location_reply, menu_sync_writes,
+    no_entities_message, no_safe_spot_message, open_menu_rows, open_menu_slot_count,
+    open_player_only_message, parse, parse_config, period_ticks, prevented_message,
+    removed_message, safe_spot, short, teleport_failed_message, teleported_message,
+    teleported_to_message, teleporting_message, ticket_reply, ticket_word, title_command, to_toml,
+    unable_load_playerdata_message, unable_load_target_message, unable_read_source_message,
     unknown_dimension_message, unsticking_message, unstuck_message, warning_message,
 };
 
@@ -58,6 +64,11 @@ const NBT_LINE: usize = 300;
 /// 0.1.0 hook only heard a player's own line; the dispatcher also reaches a
 /// console, which has nobody to move.
 const PLAYER_ONLY: &str = "Run this command as a player: it moves the one who typed it";
+
+/// The named-player answer to a console caller: the target is resolved at
+/// tick time and the reply goes to the caller, who must be a player here
+/// exactly as for the inventory reads (the console has no chat to answer).
+const PLAYER_ONLY_NAMED: &str = "Run this command as a player: it names the player to move";
 
 /// One scheduled item clear. The countdown is advanced at the server tick's end.
 struct Countdown {
@@ -83,6 +94,25 @@ enum Pending {
         player: PlayerRef,
         name: String,
     },
+    /// `/cu tp <name> ...`: the named player is resolved at tick time (the
+    /// caller only receives the reply), like the inventory reads.
+    TeleportNamed {
+        caller: PlayerRef,
+        name: String,
+        dimension: Option<&'static str>,
+        pos: [i32; 3],
+    },
+    /// `/cu tp <name> <other>`: both players resolved at tick time.
+    TeleportNear {
+        caller: PlayerRef,
+        name: String,
+        other: String,
+    },
+    /// `/cu unstuck <name>`: the named player resolved at tick time.
+    UnstuckNamed {
+        caller: PlayerRef,
+        name: String,
+    },
     /// `/cu chunks bylocation` is answered at the next server tick, like
     /// `unstuck`: the caller's position read inside `run_mod_command` does
     /// not reflect where the player actually is (measured in game: the
@@ -102,6 +132,54 @@ enum Pending {
         /// `true`: answer per level for every dimension, sectioned.
         all_levels: bool,
     },
+    /// `/cu blockentity entitydata|find` answered at the next server tick
+    /// from live enumeration; `find: None` is the census form.
+    BlockEntityList {
+        player: PlayerRef,
+        dimension: String,
+        find: Option<String>,
+    },
+    /// `/cu blockentity delete <x> <y> <z>` at the next server tick (the
+    /// removal is journalled by the level; upstream prints nothing).
+    BlockEntityDelete {
+        player: PlayerRef,
+        dimension: String,
+        pos: [i32; 3],
+    },
+    /// `/cu i read <name>` answered at the next server tick from the
+    /// target's live inventory slots.
+    InventoryRead {
+        player: PlayerRef,
+        name: String,
+    },
+    /// `/cu i remove <name> [<slotType>] <slot>` at the next server tick:
+    /// the slot write is journalled like the other tick writes.
+    InventoryRemove {
+        player: PlayerRef,
+        name: String,
+        slot_type: Option<String>,
+        slot: i64,
+    },
+    /// `/cu i open|enderchest <name>` at the next server tick: show the
+    /// online target's container as a copied chest menu; clicks write
+    /// through to the target (see [`OpenCopy`]).
+    InventoryOpen {
+        player: PlayerRef,
+        name: String,
+        ender: bool,
+    },
+}
+
+/// One copied other-player menu this mod opened: which player it shows,
+/// whether it is their ender chest, and the slot snapshot the menu showed
+/// at open / after the last synced click. Clicks are executed here (the
+/// pin moves nothing for `menu_clicked`) and the changed top slots are
+/// written through to the target after each click.
+#[derive(Clone)]
+struct OpenCopy {
+    target: PlayerRef,
+    ender: bool,
+    snapshot: Vec<Option<ItemStack>>,
 }
 
 /// The port's own state for one open world.
@@ -132,6 +210,8 @@ struct Mod {
     /// Pruned on `chunk_unload` and reset with the world, like `tracked` —
     /// except at `server_started`, before which the spawn chunks already load.
     chunks: Mutex<ChunkTable>,
+    /// Copied other-player menus keyed by `(caller uuid, window)`.
+    open_copies: Mutex<BTreeMap<(u128, i32), OpenCopy>>,
 }
 
 impl Mod {
@@ -151,6 +231,12 @@ impl Mod {
         self.chunks
             .lock()
             .expect("the crashutilities chunk table is held for one short step")
+    }
+
+    fn open_copies(&self) -> MutexGuard<'_, BTreeMap<(u128, i32), OpenCopy>> {
+        self.open_copies
+            .lock()
+            .expect("the crashutilities open-menu table is held for one short step")
     }
 
     /// Take a config the game read (or re-read) for this mod.
@@ -477,9 +563,189 @@ impl Mod {
                     });
                 }
             }
+            Action::BlockEntityData => {
+                let Some(player) = caller else {
+                    feedback(host, PLAYER_ONLY);
+                    return;
+                };
+                let mut guard = self.state();
+                if let Some(state) = guard.as_mut() {
+                    state.pending.push(Pending::BlockEntityList {
+                        player,
+                        dimension: dimension.to_owned(),
+                        find: None,
+                    });
+                }
+            }
+            Action::BlockEntityFind { res } => {
+                let Some(player) = caller else {
+                    feedback(host, PLAYER_ONLY);
+                    return;
+                };
+                let mut guard = self.state();
+                if let Some(state) = guard.as_mut() {
+                    state.pending.push(Pending::BlockEntityList {
+                        player,
+                        dimension: dimension.to_owned(),
+                        find: Some(res.to_owned()),
+                    });
+                }
+            }
+            Action::BlockEntityDelete { pos } => {
+                let Some(player) = caller else {
+                    feedback(host, PLAYER_ONLY);
+                    return;
+                };
+                let mut guard = self.state();
+                if let Some(state) = guard.as_mut() {
+                    state.pending.push(Pending::BlockEntityDelete {
+                        player,
+                        dimension: dimension.to_owned(),
+                        pos,
+                    });
+                }
+            }
+            Action::BlockEntityDataIn { dimension: target } => {
+                let Some(player) = caller else {
+                    feedback(host, PLAYER_ONLY);
+                    return;
+                };
+                let mut guard = self.state();
+                if let Some(state) = guard.as_mut() {
+                    state.pending.push(Pending::BlockEntityList {
+                        player,
+                        dimension: target.to_owned(),
+                        find: None,
+                    });
+                }
+            }
+            Action::BlockEntityFindIn {
+                dimension: target,
+                res,
+            } => {
+                let Some(player) = caller else {
+                    feedback(host, PLAYER_ONLY);
+                    return;
+                };
+                let mut guard = self.state();
+                if let Some(state) = guard.as_mut() {
+                    state.pending.push(Pending::BlockEntityList {
+                        player,
+                        dimension: target.to_owned(),
+                        find: Some(res.to_owned()),
+                    });
+                }
+            }
+            Action::InventoryRead { name } => {
+                let Some(player) = caller else {
+                    feedback(host, PLAYER_ONLY);
+                    return;
+                };
+                let mut guard = self.state();
+                if let Some(state) = guard.as_mut() {
+                    state.pending.push(Pending::InventoryRead {
+                        player,
+                        name: name.to_owned(),
+                    });
+                }
+            }
+            Action::InventoryRemove {
+                name,
+                slot_type,
+                slot,
+            } => {
+                let Some(player) = caller else {
+                    feedback(host, PLAYER_ONLY);
+                    return;
+                };
+                let mut guard = self.state();
+                if let Some(state) = guard.as_mut() {
+                    state.pending.push(Pending::InventoryRemove {
+                        player,
+                        name: name.to_owned(),
+                        slot_type: slot_type.map(str::to_owned),
+                        slot,
+                    });
+                }
+            }
+            Action::InventoryOpen { name } => {
+                let Some(player) = caller else {
+                    feedback(host, open_player_only_message());
+                    return;
+                };
+                let mut guard = self.state();
+                if let Some(state) = guard.as_mut() {
+                    state.pending.push(Pending::InventoryOpen {
+                        player,
+                        name: name.to_owned(),
+                        ender: false,
+                    });
+                }
+            }
+            Action::InventoryOpenEnder { name } => {
+                let Some(player) = caller else {
+                    feedback(host, open_player_only_message());
+                    return;
+                };
+                let mut guard = self.state();
+                if let Some(state) = guard.as_mut() {
+                    state.pending.push(Pending::InventoryOpen {
+                        player,
+                        name: name.to_owned(),
+                        ender: true,
+                    });
+                }
+            }
             Action::CallItemClear => self.start_manual_clear(host, dimension),
             Action::Teleport { dimension, pos } => {
                 self.queue_teleport(host, caller, dimension, pos);
+            }
+            Action::TeleportNamed {
+                name,
+                dimension,
+                pos,
+            } => {
+                let Some(caller) = caller else {
+                    feedback(host, PLAYER_ONLY_NAMED);
+                    return;
+                };
+                let mut guard = self.state();
+                if let Some(state) = guard.as_mut() {
+                    state.pending.push(Pending::TeleportNamed {
+                        caller,
+                        name: name.to_owned(),
+                        dimension,
+                        pos,
+                    });
+                }
+            }
+            Action::TeleportNear { name, other } => {
+                let Some(caller) = caller else {
+                    feedback(host, PLAYER_ONLY_NAMED);
+                    return;
+                };
+                let mut guard = self.state();
+                if let Some(state) = guard.as_mut() {
+                    state.pending.push(Pending::TeleportNear {
+                        caller,
+                        name: name.to_owned(),
+                        other: other.to_owned(),
+                    });
+                }
+            }
+            Action::UnstuckNamed { name } => {
+                let Some(caller) = caller else {
+                    feedback(host, PLAYER_ONLY_NAMED);
+                    return;
+                };
+                feedback(host, &unsticking_message(name));
+                let mut guard = self.state();
+                if let Some(state) = guard.as_mut() {
+                    state.pending.push(Pending::UnstuckNamed {
+                        caller,
+                        name: name.to_owned(),
+                    });
+                }
             }
             Action::Unstuck => {
                 let Some(player) = caller else {
@@ -538,6 +804,10 @@ impl Hooks for Mod {
         state.next_periodic = period_ticks(state.config.timer_minutes);
         // No chunk of the world being opened can be tracked yet.
         self.chunks().reset_all();
+        self.open_copies
+            .lock()
+            .expect("the crashutilities open-menu table is held for one short step")
+            .clear();
     }
 
     /// The `/cu` usages, at permission level 2 (upstream's `CommandUtils.java:21`).
@@ -592,7 +862,7 @@ impl Hooks for Mod {
             (std::mem::take(&mut state.pending), state.countdown.take())
         };
         for item in pending {
-            run_pending(host, item, &self.chunks);
+            run_pending(host, item, &self.chunks, &self.open_copies);
         }
         if let Some(countdown) = countdown {
             let next = advance_countdown(host, countdown);
@@ -696,6 +966,192 @@ impl Hooks for Mod {
     ) {
         event.listened = true;
     }
+
+    /// A pickup click in one of this mod's copied other-player menus: the
+    /// pin moves nothing for `menu_clicked`, so the click is executed here
+    /// (pickup/place/swap between the clicked slot and the cursor, for the
+    /// copied slots and the caller's own inventory slots alike) and the
+    /// copied slots are then written through to the target. Other click
+    /// modes (quick-move, drag, clone, throw) move nothing: recorded
+    /// deviation.
+    fn menu_clicked(&self, host: &mut dyn ServerHost, event: &mut MenuClickedEvent) {
+        if event.mode != 0 {
+            return;
+        }
+        let key = (event.uuid, event.window);
+        let entry = {
+            let guard = self.open_copies();
+            guard.get(&key).cloned()
+        };
+        let Some(mut entry) = entry else {
+            return;
+        };
+        let Some(menu) = host.menu(event.uuid, event.window) else {
+            self.open_copies().remove(&key);
+            return;
+        };
+        let Ok(index) = usize::try_from(event.slot) else {
+            return;
+        };
+        pickup_menu_click(host, menu, index, event.button == 1);
+        sync_open_copy(host, &mut entry, menu);
+        self.open_copies().insert(key, entry);
+    }
+
+    /// A copied menu closed: one final write-through if the menu is still
+    /// readable, then forget it. A stack left on the cursor goes back to
+    /// the caller's inventory by the game's own close; the snapshot sync
+    /// already took it out of the target at pickup time.
+    fn menu_closed(&self, host: &mut dyn ServerHost, event: &mut MenuClosedEvent) {
+        let key = (event.uuid, event.window);
+        let entry = {
+            let guard = self.open_copies();
+            guard.get(&key).cloned()
+        };
+        if let Some(mut entry) = entry
+            && let Some(menu) = host.menu(event.uuid, event.window)
+        {
+            sync_open_copy(host, &mut entry, menu);
+        }
+        self.open_copies().remove(&key);
+    }
+}
+
+/// One pickup click (`mode 0`) in an open copied menu: vanilla's pickup
+/// between the clicked menu slot and the cursor — take all (left) or one
+/// (right), place all or one, top up a like stack, or swap on a left click
+/// into a different kind. Executed here because the pin's `menu_clicked`
+/// moves nothing itself.
+fn pickup_menu_click(host: &mut dyn ServerHost, menu: MenuRef, index: usize, right: bool) {
+    let slot_place = ItemPlace::MenuSlot { menu, slot: index };
+    let cursor_place = menu.cursor();
+    let carried = menu.carried(&*host).flatten();
+    let held = menu.slot(&*host, index).flatten();
+    match (held, carried) {
+        (Some(stack), None) => {
+            let amount = if right { 1 } else { stack.count() };
+            let _ = move_place_stack(host, &slot_place, &cursor_place, amount);
+        }
+        (None, Some(stack)) => {
+            let amount = if right { 1 } else { stack.count() };
+            let _ = move_place_stack(host, &cursor_place, &slot_place, amount);
+        }
+        (Some(_), Some(stack)) => {
+            let amount = if right { 1 } else { stack.count() };
+            if move_place_stack(host, &cursor_place, &slot_place, amount) == 0 && !right {
+                swap_places(host, &cursor_place, &slot_place);
+            }
+        }
+        (None, None) => {}
+    }
+}
+
+/// Moves up to `amount` of `from`'s stack to `to` in one transaction; what
+/// did not fit goes back to `from`. Returns what landed.
+fn move_place_stack(
+    host: &mut dyn ServerHost,
+    from: &ItemPlace,
+    to: &ItemPlace,
+    amount: u32,
+) -> u32 {
+    if amount == 0 {
+        return 0;
+    }
+    let Some(resource) = from.resource(host) else {
+        return 0;
+    };
+    host.transaction(|host, tx| {
+        let got = from.extract(host, tx, &resource, amount);
+        if got == 0 {
+            return Ok::<u32, ()>(0);
+        }
+        let went = to.insert(host, tx, &resource, got);
+        if went < got {
+            let _ = from.insert(host, tx, &resource, got - went);
+        }
+        Ok(went)
+    })
+    .unwrap_or(0)
+}
+
+/// Exchanges two places' stacks in one transaction.
+fn swap_places(host: &mut dyn ServerHost, first: &ItemPlace, second: &ItemPlace) {
+    let Some(second_resource) = second.resource(host) else {
+        let _ = move_place_stack(host, first, second, u32::MAX);
+        return;
+    };
+    let _ = host.transaction(|host, tx| {
+        let from_second = second.extract(host, tx, &second_resource, u32::MAX);
+        let first_resource = first.resource(host);
+        let from_first = first_resource
+            .as_ref()
+            .map_or(0, |resource| first.extract(host, tx, resource, u32::MAX));
+        let mut back = 0;
+        if let Some(resource) = &first_resource {
+            back = second.insert(host, tx, resource, from_first);
+        }
+        let into_first = first.insert(host, tx, &second_resource, from_second);
+        if into_first < from_second {
+            let _ = second.insert(host, tx, &second_resource, from_second - into_first);
+        }
+        if back < from_first
+            && let Some(resource) = &first_resource
+        {
+            let _ = first.insert(host, tx, resource, from_first - back);
+        }
+        Ok::<(), ()>(())
+    });
+}
+
+/// Writes the copied menu's current top slots through to the target player:
+/// every slot whose id changed since the snapshot (`menu_sync_writes`), plus
+/// every same-id slot whose count changed, takes the menu's stack. The
+/// snapshot then re-reads the menu so the next click diffs against what the
+/// target now holds.
+fn sync_open_copy(host: &mut dyn ServerHost, entry: &mut OpenCopy, menu: MenuRef) {
+    let count = open_menu_slot_count(entry.ender);
+    let current: Vec<Option<ItemStack>> = (0..count)
+        .map(|index| menu.slot(&*host, index).flatten())
+        .collect();
+    let before_ids: Vec<Option<String>> = entry
+        .snapshot
+        .iter()
+        .map(|stack| stack.as_ref().map(|held| held.item().id(&*host)))
+        .collect();
+    let after_ids: Vec<Option<String>> = current
+        .iter()
+        .map(|stack| stack.as_ref().map(|held| held.item().id(&*host)))
+        .collect();
+    let before_refs: Vec<Option<&str>> = before_ids.iter().map(|id| id.as_deref()).collect();
+    let after_refs: Vec<Option<&str>> = after_ids.iter().map(|id| id.as_deref()).collect();
+    let mut changed: Vec<usize> = menu_sync_writes(&before_refs, &after_refs)
+        .into_iter()
+        .map(|(index, _)| index)
+        .collect();
+    for (index, (before, after)) in entry
+        .snapshot
+        .iter()
+        .zip(current.iter())
+        .enumerate()
+        .take(count)
+    {
+        let before_count = before.as_ref().map_or(0, |held| held.count());
+        let after_count = after.as_ref().map_or(0, |held| held.count());
+        if before_count != after_count && !changed.contains(&index) {
+            changed.push(index);
+        }
+    }
+    changed.sort_unstable();
+    for index in changed {
+        let stack = current[index].clone();
+        let slot = u32::try_from(index).unwrap_or(u32::MAX);
+        if entry.ender {
+            let _ = entry.target.set_ender_chest_slot(host, slot, stack);
+        } else {
+            let _ = entry.target.set_inventory_slot(host, slot, stack);
+        }
+    }
+    entry.snapshot = current;
 }
 
 /// Remove one entity from the tracked table, if it is there.
@@ -734,6 +1190,15 @@ fn usages() -> Vec<String> {
         usages.push(format!("{root} chunks all bylocation"));
         usages.push(format!("{root} chunks all bylocation <loc:word>"));
         usages.push(format!("{root} chunks all byticket <tic:word>"));
+        usages.push(format!("{root} blockentity entitydata"));
+        usages.push(format!("{root} blockentity find <type:word>"));
+        usages.push(format!("{root} blockentity <dimension:word> entitydata"));
+        usages.push(format!(
+            "{root} blockentity <dimension:word> find <type:word>"
+        ));
+        usages.push(format!(
+            "{root} blockentity delete <x:integer> <y:integer> <z:integer>"
+        ));
         usages.push(format!("{root} chunks <dimension:word> bylocation"));
         usages.push(format!(
             "{root} chunks <dimension:word> bylocation <loc:word>"
@@ -741,11 +1206,33 @@ fn usages() -> Vec<String> {
         usages.push(format!(
             "{root} chunks <dimension:word> byticket <tic:word>"
         ));
+        for inventory_root in ["i", "inventory"] {
+            usages.push(format!("{root} {inventory_root} read <name:word>"));
+            usages.push(format!(
+                "{root} {inventory_root} remove <name:word> <slot:integer>"
+            ));
+            usages.push(format!(
+                "{root} {inventory_root} remove <name:word> <slotType:word> <slot:integer>"
+            ));
+            usages.push(format!("{root} {inventory_root} open <name:word>"));
+            usages.push(format!("{root} {inventory_root} enderchest <name:word>"));
+        }
         usages.push(format!("{root} callitemclear"));
         usages.push(format!(
             "{root} tp <dimension:word> <x:integer> <y:integer> <z:integer>"
         ));
+        // The named forms share the first word with the self form above: the
+        // dispatcher merges them onto one node and `runtime::parse` decides
+        // dimension-word vs player-name (the `e remove items` precedent).
+        usages.push(format!(
+            "{root} tp <name:word> <x:integer> <y:integer> <z:integer>"
+        ));
+        usages.push(format!(
+            "{root} tp <name:word> <x:integer> <y:integer> <z:integer> <dimension:word>"
+        ));
+        usages.push(format!("{root} tp <name:word> <other:word>"));
         usages.push(format!("{root} unstuck"));
+        usages.push(format!("{root} unstuck <name:word>"));
     }
     usages
 }
@@ -769,7 +1256,9 @@ fn command_line(invocation: &CommandInvocation) -> String {
             _ => continue,
         };
         if argument.name == "dimension"
-            && let Some(pos) = parts.iter().position(|literal| literal == "chunks")
+            && let Some(pos) = parts
+                .iter()
+                .position(|literal| literal == "chunks" || literal == "blockentity")
         {
             parts.insert(pos + 1, rendered);
             continue;
@@ -825,8 +1314,51 @@ fn status_word(chunk: &mod_api::ChunkRef, host: &mut dyn ServerHost) -> Option<&
     })
 }
 
+/// Lift `target` to the highest safe spot in its own column and report to
+/// `sink` (the target itself for the self form, the caller for the named
+/// form). Upstream's inline `unstuck` and its online NPE are not reproduced:
+/// the safe-spot substitute is the port's documented rule for both forms.
+fn run_unstuck(host: &mut dyn ServerHost, target: PlayerRef, name: &str, sink: PlayerRef) {
+    let Some(dimension) = target.dimension(host).map(|id| id.to_string()) else {
+        return;
+    };
+    let Some([x, _, z]) = target.entity().position(host) else {
+        return;
+    };
+    let block_x = x.floor() as i32;
+    let block_z = z.floor() as i32;
+    let column = sample_column(host, &dimension, block_x, block_z);
+    let Some(y) = safe_spot(&column) else {
+        let line = no_safe_spot_message(name);
+        let _ = sink.tell(host, Text::literal(line));
+        return;
+    };
+    // `/tp` with `.5` coordinates centres the player in the block, which
+    // is what 0.1.0's console line did.
+    let dest = [
+        f64::from(block_x) + 0.5,
+        f64::from(y),
+        f64::from(block_z) + 0.5,
+    ];
+    if target
+        .entity()
+        .teleport_to_level(host, &dimension, dest, None)
+    {
+        let line = unstuck_message(name, [block_x, y, block_z]);
+        let _ = sink.tell(host, Text::literal(line));
+    } else {
+        let line = teleport_failed_message(name);
+        let _ = sink.tell(host, Text::literal(line));
+    }
+}
+
 /// Run one queued self-teleport. A player who logged off in between is skipped.
-fn run_pending(host: &mut dyn ServerHost, pending: Pending, chunks: &Mutex<ChunkTable>) {
+fn run_pending(
+    host: &mut dyn ServerHost,
+    pending: Pending,
+    chunks: &Mutex<ChunkTable>,
+    open_copies: &Mutex<BTreeMap<(u128, i32), OpenCopy>>,
+) {
     match pending {
         Pending::Teleport {
             player,
@@ -849,38 +1381,89 @@ fn run_pending(host: &mut dyn ServerHost, pending: Pending, chunks: &Mutex<Chunk
                 let _ = player.tell(host, Text::literal(line));
             }
         }
-        Pending::Unstuck { player, name } => {
-            let Some(dimension) = player.dimension(host).map(|id| id.to_string()) else {
+        Pending::TeleportNamed {
+            caller,
+            name,
+            dimension,
+            pos,
+        } => {
+            let Some(target) = online_player(host, &name) else {
+                // No online player by that name. A bare word with no
+                // dimension argument keeps the published self-form refusal
+                // (`Unknown dimension <word>`, the `nowhere` leg) unless a
+                // profile is known, which is upstream's offline failure.
+                let line = if dimension.is_none() && host.profile_by_name(&name).is_none() {
+                    unknown_dimension_message(&name)
+                } else {
+                    unable_read_source_message().to_owned()
+                };
+                let _ = caller.tell(host, Text::literal(line));
                 return;
             };
-            let Some([x, _, z]) = player.entity().position(host) else {
+            let Some(dimension) = dimension
+                .map(ToOwned::to_owned)
+                .or_else(|| target.dimension(host).map(|id| id.to_string()))
+            else {
                 return;
             };
-            let block_x = x.floor() as i32;
-            let block_z = z.floor() as i32;
-            let column = sample_column(host, &dimension, block_x, block_z);
-            let Some(y) = safe_spot(&column) else {
-                let line = no_safe_spot_message(&name);
-                let _ = player.tell(host, Text::literal(line));
-                return;
-            };
-            // `/tp` with `.5` coordinates centres the player in the block, which
-            // is what 0.1.0's console line did.
-            let target = [
-                f64::from(block_x) + 0.5,
-                f64::from(y),
-                f64::from(block_z) + 0.5,
-            ];
-            if player
+            let dest = [f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2])];
+            if target
                 .entity()
-                .teleport_to_level(host, &dimension, target, None)
+                .teleport_to_level(host, &dimension, dest, None)
             {
-                let line = unstuck_message(&name, [block_x, y, block_z]);
-                let _ = player.tell(host, Text::literal(line));
+                let line = teleported_message(&name, &dimension, pos);
+                let _ = caller.tell(host, Text::literal(line));
             } else {
                 let line = teleport_failed_message(&name);
-                let _ = player.tell(host, Text::literal(line));
+                let _ = caller.tell(host, Text::literal(line));
             }
+        }
+        Pending::TeleportNear {
+            caller,
+            name,
+            other,
+        } => {
+            // Upstream resolves the OTHER player's position first
+            // (`TeleportCommand.java:68-83`); its failure precedes the
+            // target's own load failure.
+            let Some(other_player) = online_player(host, &other) else {
+                let _ = caller.tell(host, Text::literal(unable_load_target_message()));
+                return;
+            };
+            let Some([ox, oy, oz]) = other_player.entity().position(host) else {
+                let _ = caller.tell(host, Text::literal(unable_load_target_message()));
+                return;
+            };
+            let Some(dimension) = other_player.dimension(host).map(|id| id.to_string()) else {
+                return;
+            };
+            let Some(target) = online_player(host, &name) else {
+                let _ = caller.tell(host, Text::literal(unable_read_source_message()));
+                return;
+            };
+            let pos = [ox.floor() as i32, oy.floor() as i32, oz.floor() as i32];
+            let dest = [f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2])];
+            if target
+                .entity()
+                .teleport_to_level(host, &dimension, dest, None)
+            {
+                let line = teleported_to_message(&name, pos);
+                let _ = caller.tell(host, Text::literal(line));
+            } else {
+                let line = teleport_failed_message(&name);
+                let _ = caller.tell(host, Text::literal(line));
+            }
+        }
+        Pending::Unstuck { player, name } => {
+            run_unstuck(host, player, &name, player);
+        }
+        Pending::UnstuckNamed { caller, name } => {
+            let Some(target) = online_player(host, &name) else {
+                let line = unable_load_playerdata_message(&name);
+                let _ = caller.tell(host, Text::literal(line));
+                return;
+            };
+            run_unstuck(host, target, &name, caller);
         }
         Pending::ChunksByLocation {
             player,
@@ -1071,7 +1654,206 @@ fn run_pending(host: &mut dyn ServerHost, pending: Pending, chunks: &Mutex<Chunk
             let line = chunks_reply(&dimension, total, &nearest);
             let _ = player.tell(host, Text::literal(line));
         }
+        Pending::BlockEntityList {
+            player,
+            dimension,
+            find,
+        } => {
+            if player.name(host).is_none() {
+                return;
+            }
+            let bes = host
+                .level(&dimension)
+                .map(|level| live_block_entities(host, level, &dimension))
+                .unwrap_or_default();
+            let refs: Vec<([i32; 3], &str)> =
+                bes.iter().map(|(pos, id)| (*pos, id.as_str())).collect();
+            let line = match &find {
+                None => be_census_reply(&be_census(&refs)),
+                Some(res) => be_find_reply(&refs, res),
+            };
+            if let Some(line) = line {
+                let _ = player.tell(host, Text::literal(line));
+            }
+        }
+        Pending::BlockEntityDelete {
+            player,
+            dimension,
+            pos,
+        } => {
+            if player.name(host).is_none() {
+                return;
+            }
+            // Exact removal surface: journalled, block kept, contents
+            // discarded; only the level in place answers true (parked and
+            // unloaded positions refuse). Upstream prints nothing.
+            if let Some(level) = host.level(&dimension) {
+                level.remove_block_entity(host, pos);
+            }
+        }
+        Pending::InventoryRead { player, name } => {
+            if player.name(host).is_none() {
+                return;
+            }
+            // Online players only: upstream falls back to a saved-file fake
+            // player (`WorldUtils.java:71-93`), and the pin has no
+            // name-to-playerdata load here; an unknown name prints nothing,
+            // exactly upstream's silent `applyToPlayer` miss.
+            let Some(target) = online_player(host, &name) else {
+                return;
+            };
+            let Some(slots) = target.inventory_slots(host) else {
+                return;
+            };
+            let entries: Vec<(u32, String)> = slots
+                .iter()
+                .map(|(slot, stack)| (*slot, stack.item().id(host)))
+                .collect();
+            let line = inventory_read_reply(&entries);
+            let _ = player.tell(host, Text::literal(line));
+        }
+        Pending::InventoryRemove {
+            player,
+            name,
+            slot_type,
+            slot,
+        } => {
+            if player.name(host).is_none() {
+                return;
+            }
+            let failed = inventory_remove_failed_message(slot);
+            let Some(number) = inventory_slot_number(slot_type.as_deref(), slot) else {
+                let _ = player.tell(host, Text::literal(failed));
+                return;
+            };
+            let Some(target) = online_player(host, &name) else {
+                let _ = player.tell(host, Text::literal(failed));
+                return;
+            };
+            let held = target.inventory_slots(host).and_then(|slots| {
+                slots
+                    .iter()
+                    .find(|(held_slot, _)| *held_slot == number)
+                    .map(|(_, stack)| stack.item().id(host))
+            });
+            let Some(id) = held else {
+                let _ = player.tell(host, Text::literal(failed));
+                return;
+            };
+            if target.set_inventory_slot(host, number, None).is_ok() {
+                let line = inventory_removed_message(&id, &name);
+                let _ = player.tell(host, Text::literal(line));
+            } else {
+                let _ = player.tell(host, Text::literal(failed));
+            }
+        }
+        Pending::InventoryOpen {
+            player,
+            name,
+            ender,
+        } => {
+            if player.name(host).is_none() {
+                return;
+            }
+            // Online players only, shown as a copied chest menu: the pin has
+            // no live binding to another player's inventory, so clicks are
+            // executed by `menu_clicked` and written through per click (see
+            // `sync_open_copy`). Offline names refuse with upstream's two
+            // lines: a profile the user cache knows but whose saved data
+            // this slice does not load, or no profile at all. The
+            // name->UUID->snapshot read route exists at the pin; landing it
+            // unproven is this slice's explicit non-goal.
+            let Some(target) = online_player(host, &name) else {
+                let line = if host.profile_by_name(&name).is_some() {
+                    cannot_load_player_message()
+                } else {
+                    cannot_find_player_message()
+                };
+                let _ = player.tell(host, Text::literal(line));
+                return;
+            };
+            let count = open_menu_slot_count(ender);
+            let mut items: Vec<Option<ItemStack>> = vec![None; count];
+            if ender {
+                if let Some(slots) = target.ender_chest(host) {
+                    for (slot, stack) in slots {
+                        if let Ok(index) = usize::try_from(slot)
+                            && index < count
+                        {
+                            items[index] = Some(stack);
+                        }
+                    }
+                }
+            } else if let Some(slots) = target.inventory_slots(host) {
+                for (slot, stack) in slots {
+                    if let Ok(index) = usize::try_from(slot)
+                        && index < count
+                    {
+                        items[index] = Some(stack);
+                    }
+                }
+            }
+            let title = if ender {
+                format!("{name}'s Ender Chest")
+            } else {
+                format!("{name}'s Inventory")
+            };
+            let opened = host.open_menu(
+                player.uuid(),
+                open_menu_rows(ender),
+                Text::literal(title),
+                items.clone(),
+                MenuReplace::CloseFirst,
+            );
+            if let Ok(Some(window)) = opened {
+                open_copies
+                    .lock()
+                    .expect("the crashutilities open-menu table is held for one short step")
+                    .insert(
+                        (player.uuid(), window),
+                        OpenCopy {
+                            target,
+                            ender,
+                            snapshot: items,
+                        },
+                    );
+            }
+        }
     }
+}
+
+/// The online player named `name` (vanilla's name lookup is
+/// case-insensitive), or `None` when nobody by that name is on.
+fn online_player(host: &mut dyn ServerHost, name: &str) -> Option<PlayerRef> {
+    host.players().server_players().into_iter().find(|player| {
+        player
+            .name(host)
+            .is_some_and(|known| known.eq_ignore_ascii_case(name))
+    })
+}
+
+/// Every live block entity of `level` in `dimension`, composed from
+/// per-chunk boxes (one chunk each, far under the pin's 64-chunk cap) over
+/// the level's loaded chunks; sorted by position, duplicates impossible
+/// (boxes are disjoint). Loads nothing.
+fn live_block_entities(
+    host: &mut dyn ServerHost,
+    level: mod_api::LevelRef,
+    dimension: &str,
+) -> Vec<([i32; 3], String)> {
+    let (min_y, max_y) = dimension_bounds(dimension);
+    let height = max_y - min_y;
+    let mut found = Vec::new();
+    if let Some(loaded) = level.loaded_chunks(host) {
+        for chunk in loaded {
+            let (min, max) = chunk_box(chunk.pos(), min_y, height);
+            if let Some(bes) = level.block_entities(host, min, max) {
+                found.extend(bes.into_iter().map(|at| (at.pos, at.id)));
+            }
+        }
+    }
+    found.sort_unstable_by_key(|(pos, _)| *pos);
+    found
 }
 
 /// Sample the player's whole column. A block that cannot be read (an unloaded
@@ -1387,5 +2169,22 @@ mod tests {
             [0.0; 3],
         );
         assert_eq!(command_line(&tp), "cu tp the_nether 1 2 3");
+        // Scoped blockentity interleaves the dimension argument too.
+        let scoped_be = CommandInvocation::new(
+            vec!["cu".to_owned(), "blockentity".to_owned(), "find".to_owned()],
+            vec![
+                arg(
+                    "dimension",
+                    CommandArgumentValue::String("the_nether".to_owned()),
+                ),
+                arg("type", CommandArgumentValue::String("chest".to_owned())),
+            ],
+            mod_api::DimensionKey::OVERWORLD,
+            [0.0; 3],
+        );
+        assert_eq!(
+            command_line(&scoped_be),
+            "cu blockentity the_nether find chest"
+        );
     }
 }

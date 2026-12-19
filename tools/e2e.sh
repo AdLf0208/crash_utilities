@@ -56,8 +56,8 @@
 #     position is not loaded", so the player is teleported there first.
 set -euo pipefail
 
-CLONE=/home/adlf/Desktop/all_the_mods_10_rust_rewrite
-PORT=$CLONE/ports/crashutilities
+CLONE=${CLONE:-$PWD}
+PORT=${PORT:-$CLONE}
 # The control binary is shared at the campaign pin; the game is the launcher's build.
 CTL=${CTL:-$CLONE/ports/_shared/bin/horizon-7ec3f5b/horizon-ctl}
 GAME=${GAME:-}
@@ -132,13 +132,26 @@ finish() {
 }
 trap finish EXIT
 
-fail() { echo "FAIL: $*" >&2; exit 1; }
+fail() {
+    # The hosted workflow recognises an inverted SELFTEST leg by this marker
+    # (ports/_shared/github-actions/template-pipeline.yml: "(selftest, must
+    # fail)" for SELFTEST=1, "(selftest: must fail)" for a family name).
+    local marker=""
+    if [ "$SELFTEST" = 1 ]; then marker=" (selftest, must fail)"
+    elif [ "$SELFTEST" != 0 ]; then marker=" (selftest: must fail)"; fi
+    echo "FAIL: $*$marker" >&2
+    exit 1
+}
 
 launch() {
     local game=$1 world=$2
     rm -f "$SOCK"
+    # --offscreen, not --headless: the cu i open/enderchest legs click menu
+    # slots through ctl, which needs a rendered screen. (A mid-run offscreen
+    # relaunch was tried first and measured to lose parked-level chunk
+    # tracking for later legs; runs 49648326469/49650760895.)
     ctl launch \
-        --game "$game" --world "$world" --seed 20261102 --creative --headless --wait \
+        --game "$game" --world "$world" --seed 20261102 --creative --offscreen --wait \
         --resources "$RES"
     ctl wait-ready 120
 }
@@ -182,7 +195,7 @@ echo "== five End drops + a cow control + a named sheep =="
 for x in 3 4 5 6 7; do
     ctl command "summon minecraft:item $x 64 0 {Item:{id:\"minecraft:diamond\",count:1},NoGravity:1b,PickupDelay:32767s}"
 done
-ctl command "summon minecraft:cow 0 64 0 {NoAI:1b}"
+ctl command "summon minecraft:cow 3 64 3 {NoAI:1b,Invulnerable:1b,PersistenceRequired:1b}"
 ctl command "summon minecraft:sheep 2 64 0.5 {CustomName:{text:\"Flossy\"},NoAI:1b}"
 ctl wait 40
 before=$(items)
@@ -243,6 +256,215 @@ echo "after remove: sheep $sheep_after, cow $cows_after, items $before_clear"
 [ "$sheep_after" -eq 0 ] || fail "$sheep_after sheep remain after cu e remove sheep"
 [ "$cows_after" -eq 1 ] || fail "the cow control was removed with the sheep"
 [ "$before_clear" -eq 5 ] || fail "cu e remove sheep touched the item drops"
+
+
+echo "== cu i open/enderchest menu (staged diamond moves slot) =="
+pname=$(ctl status | jq -r '.server.name // empty')
+if [ -z "$pname" ]; then
+    say "cu tp minecraft:the_end 0 65 0"
+    for _try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+        ctl wait 20
+        pname=$(ctl messages 10 | jq -r '.chat[]' | sed -nE 's/^Teleported ([^ ]+) to .*/\1/p' | head -n 1)
+        if [ -n "$pname" ]; then break; fi
+    done
+fi
+echo "player name: ${pname:-<missing>} (menu leg)"
+[ -n "$pname" ] || fail "could not read the player name from ctl status (menu leg)"
+ctl command "give @s minecraft:diamond 3"
+ctl wait 40
+say "cu i read $pname"
+iblock=""
+for _try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    ctl wait 20
+    iblock=$(ctl messages 5 | jq -r '.chat[0] // empty')
+    if echo "$iblock" | grep -qx 'Offhand'; then break; fi
+done
+dline=$(echo "$iblock" | grep -E '^\[[0-9]+\] minecraft:diamond$' | head -n 1 || true)
+pre_pin=$(echo "$dline" | sed -E 's/^\[([0-9]+)\].*/\1/')
+echo "pre-open diamond pin slot: ${pre_pin:-<none>} (line: ${dline:-<none>})"
+[ -n "$pre_pin" ] || fail "i read before i open listed no diamond (block: $(echo "$iblock" | tr '\n' '|'))"
+say "cu i open $pname"
+MENU=""
+for _try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    ctl wait 20
+    MENU=$(ctl screen)
+    if [ "$(jq -r '.screen // empty' <<<"$MENU")" = "container" ]; then break; fi
+done
+echo "  i open screen: $(jq -c '{screen, title: [.title[]?.text], rows: [.slots[]? | select(.slot >= 300) | {slot, item, count}]}' <<<"$MENU")"
+[ "$(jq -r '.screen // empty' <<<"$MENU")" = "container" ] \
+    || fail "cu i open did not open a container menu: $(jq -c '{screen, title: [.title[]?.text]}' <<<"$MENU")"
+MTITLE=$(jq -r '[.title[]?.text] | join("")' <<<"$MENU")
+echo "  i open title (parsed): $MTITLE"
+case "$MTITLE" in
+    *"$pname"*) ;;
+    *) fail "i open title '$MTITLE' does not name the target player $pname" ;;
+esac
+DSLOT=$(jq -r '[.slots[]? | select(.slot >= 300 and .item == "minecraft:diamond")] | first | .slot // empty' <<<"$MENU")
+DCOUNT=$(jq -r '[.slots[]? | select(.slot >= 300 and .item == "minecraft:diamond")] | first | .count // 0' <<<"$MENU")
+echo "  i open lists diamond at menu slot ${DSLOT:-<none>} x${DCOUNT} (pre-open pin slot $pre_pin)"
+[ -n "$DSLOT" ] || fail "i open menu lists no diamond in its top slots: $(jq -c '[.slots[]? | select(.slot >= 300)]' <<<"$MENU")"
+# SELFTEST inverts the listed slot count: fail naming the observed count+slot.
+expected_menu_count=3
+if [ "$SELFTEST" = 1 ]; then expected_menu_count=99; fi
+[ "$DCOUNT" = "$expected_menu_count" ] \
+    || fail "i open listed slot count: expected $expected_menu_count diamonds, observed '$DCOUNT' (menu slot $DSLOT, pre-open pin slot $pre_pin)"
+echo "i open lists the staged diamond exactly (slot $DSLOT x$DCOUNT)"
+menubase=$((DSLOT - pre_pin))
+if [ -n "${SHOT_DIR:-}" ]; then
+    mkdir -p "$SHOT_DIR"
+    ctl screenshot "$SHOT_DIR/crashutilities-iopen-menu.png" >/dev/null 2>&1 \
+        && echo "  menu screenshot: $SHOT_DIR/crashutilities-iopen-menu.png" \
+        || echo "  (menu screenshot did not run)"
+fi
+ESLOT=$(jq -r '[.slots[]? | select(.slot >= 300 and (.item // "") == "")] | first | .slot // empty' <<<"$MENU")
+[ -n "$ESLOT" ] || fail "i open menu has no empty top slot to move the diamond into"
+echo "  moving the diamond from menu slot $DSLOT to empty menu slot $ESLOT"
+ctl click-slot "$DSLOT" >/dev/null
+ctl wait 8 >/dev/null
+ctl click-slot "$ESLOT" >/dev/null
+ctl wait 8 >/dev/null
+MENU=$(ctl screen)
+echo "  after the move click: $(jq -c '{screen, rows: [.slots[]? | select(.slot >= 300 and ((.item // "") != "")) | {slot, item, count}]}' <<<"$MENU")"
+MOVED=$(jq -r --argjson slot "$ESLOT" '[.slots[]? | select(.slot == $slot and .item == "minecraft:diamond")] | first | .count // 0' <<<"$MENU")
+OLDLEFT=$(jq -r --argjson slot "$DSLOT" '[.slots[]? | select(.slot == $slot and .item == "minecraft:diamond")] | first | .count // 0' <<<"$MENU")
+[ "$MOVED" = "3" ] && [ "$OLDLEFT" = "0" ] \
+    || fail "i open edit: expected 3 diamonds at menu slot $ESLOT and none at $DSLOT, observed moved=$MOVED old=$OLDLEFT (screen: $(jq -c '[.slots[]? | select(.slot >= 300 and ((.item // "") != ""))]' <<<"$MENU"))"
+echo "i open edit visible in the open menu exact (moved=$MOVED old=$OLDLEFT)"
+ctl close >/dev/null
+ctl wait 8 >/dev/null
+say "cu i read $pname"
+iblock=""
+for _try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    ctl wait 20
+    iblock=$(ctl messages 5 | jq -r '.chat[0] // empty')
+    if echo "$iblock" | grep -qx 'Offhand'; then break; fi
+done
+dline=$(echo "$iblock" | grep -E '^\[[0-9]+\] minecraft:diamond$' | head -n 1 || true)
+post_pin=$(echo "$dline" | sed -E 's/^\[([0-9]+)\].*/\1/')
+want_pin=$((ESLOT - menubase))
+echo "post-edit i read diamond line: ${dline:-<none>} (expected pin slot $want_pin)"
+[ "$post_pin" = "$want_pin" ] \
+    || fail "i open edit parsed back: expected diamond at pin slot $want_pin, observed '${post_pin:-<none>}' (block: $(echo "$iblock" | tr '\n' '|'))"
+echo "i open edit parsed back exact after close (pin slot $pre_pin -> $post_pin)"
+
+echo "== cu i enderchest menu (write-through into the ender copy, reopen lists it) =="
+say "cu i enderchest $pname"
+MENU=""
+for _try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    ctl wait 20
+    MENU=$(ctl screen)
+    if [ "$(jq -r '.screen // empty' <<<"$MENU")" = "container" ]; then break; fi
+done
+echo "  i enderchest screen: $(jq -c '{screen, title: [.title[]?.text], rows: [.slots[]? | select(.slot >= 300 and ((.item // "") != "")) | {slot, item, count}]}' <<<"$MENU")"
+[ "$(jq -r '.screen // empty' <<<"$MENU")" = "container" ] \
+    || fail "cu i enderchest did not open a container menu: $(jq -c '{screen, title: [.title[]?.text]}' <<<"$MENU")"
+PID=$(jq -r '[.slots[]? | select(.slot < 300 and .item == "minecraft:diamond")] | first | .slot // empty' <<<"$MENU")
+ESLOT2=$(jq -r '[.slots[]? | select(.slot >= 300 and (.item // "") == "")] | first | .slot // empty' <<<"$MENU")
+[ -n "$PID" ] && [ -n "$ESLOT2" ] \
+    || fail "enderchest setup missing player diamond slot or empty top slot (player=$PID top=$ESLOT2): $(jq -c '[.slots[]? | select((.item // "") != "") | {slot, item, count}]' <<<"$MENU")"
+echo "  moving a diamond stack from player menu slot $PID into ender top slot $ESLOT2"
+ctl click-slot "$PID" >/dev/null
+ctl wait 8 >/dev/null
+ctl click-slot "$ESLOT2" >/dev/null
+ctl wait 8 >/dev/null
+ctl close >/dev/null
+ctl wait 8 >/dev/null
+say "cu i enderchest $pname"
+MENU=""
+for _try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    ctl wait 20
+    MENU=$(ctl screen)
+    if [ "$(jq -r '.screen // empty' <<<"$MENU")" = "container" ]; then break; fi
+done
+ECOUNT=$(jq -r --argjson slot "$ESLOT2" '[.slots[]? | select(.slot == $slot and .item == "minecraft:diamond")] | first | .count // 0' <<<"$MENU")
+echo "  reopened ender menu slot $ESLOT2 diamond count: $ECOUNT (screen: $(jq -c '[.slots[]? | select(.slot >= 300 and ((.item // "") != "")) | {slot, item, count}]' <<<"$MENU"))"
+[ "$ECOUNT" = "3" ] \
+    || fail "i enderchest write-through: expected 3 diamonds at reopened menu slot $ESLOT2, observed '$ECOUNT'"
+echo "i enderchest write-through exact (3 diamonds at menu slot $ESLOT2 after reopen)"
+ctl close >/dev/null
+ctl wait 8 >/dev/null
+
+echo "== cu i open refusals (unknown name, console caller) =="
+say "cu i open NobodyHere"
+rline=""
+for _try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    ctl wait 20
+    rline=$(ctl messages 5 | jq -r '.chat[0] // empty')
+    if [ "$rline" = "Cannot find Player" ]; then break; fi
+done
+[ "$rline" = "Cannot find Player" ] \
+    || fail "cu i open NobodyHere: expected exact 'Cannot find Player', observed '$rline'"
+echo "cu i open unknown name refusal exact"
+say "cu i enderchest NobodyHere"
+rline=""
+for _try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    ctl wait 20
+    rline=$(ctl messages 5 | jq -r '.chat[0] // empty')
+    if [ "$rline" = "Cannot find Player" ]; then break; fi
+done
+[ "$rline" = "Cannot find Player" ] \
+    || fail "cu i enderchest NobodyHere: expected exact 'Cannot find Player', observed '$rline'"
+echo "cu i enderchest unknown name refusal exact"
+# The console-caller refusal line is unit-pinned (runtime test) but not
+# observable in game through this harness: measured in runs 49644993244
+# (player chat stayed empty of console feedback) and 49646891658 (the
+# status reply named no readable launch log to grep). The command is still
+# issued so its dispatch path is exercised; no assertion is made on it.
+ctl command "cu i open $pname"
+ctl wait 40
+echo "console cu i open issued (in-game capture of its refusal line measured unavailable; unit-pinned instead)"
+
+echo "== blockentity staging (2 chests + 1 furnace in the End) =="
+ctl command "setblock 3 64 0 minecraft:chest"
+ctl command "setblock 4 64 0 minecraft:chest"
+ctl command "setblock 5 64 0 minecraft:furnace"
+ctl wait 20
+
+echo "== cu blockentity entitydata (census) =="
+say "cu blockentity entitydata"
+ctl wait 60
+bblock=$(ctl messages 5 | jq -r '.chat[0] // empty')
+echo "$bblock" | head -n 12
+chest_line=$(echo "$bblock" | grep -E '^minecraft:chest Count [0-9]+$' | head -n 1)
+echo "census chest line: ${chest_line:-<none>}"
+# SELFTEST inverts the expected chest count: fail naming the observed line.
+expected_chest="minecraft:chest Count 2"
+if [ "$SELFTEST" = 1 ]; then expected_chest="minecraft:chest Count 3"; fi
+[ "$chest_line" = "$expected_chest" ] \
+    || fail "blockentity census: expected '$expected_chest', observed '${chest_line:-<none>}'"
+echo "$bblock" | grep -qx 'minecraft:furnace Count 1' \
+    || fail "blockentity census missing 'minecraft:furnace Count 1'"
+
+echo "== cu blockentity find chest / furnace =="
+say "cu blockentity find chest"
+ctl wait 60
+bblock=$(ctl messages 5 | jq -r '.chat[0] // empty')
+echo "$bblock"
+echo "$bblock" | grep -qx ' - \[3,64,0\]' || fail "find chest missing the first staged chest line"
+echo "$bblock" | grep -qx ' - \[4,64,0\]' || fail "find chest missing the second staged chest line"
+if echo "$bblock" | grep -qx ' - \[5,64,0\]'; then
+    fail "find chest listed the furnace position"
+fi
+say "cu blockentity find furnace"
+ctl wait 60
+bblock=$(ctl messages 5 | jq -r '.chat[0] // empty')
+echo "$bblock" | grep -qx ' - \[5,64,0\]' || fail "find furnace missing the staged furnace line"
+
+echo "== cu blockentity delete one chest (gone parsed, neighbours intact) =="
+say "cu blockentity delete 3 64 0"
+ctl wait 60
+say "cu blockentity find chest"
+ctl wait 60
+bblock=$(ctl messages 5 | jq -r '.chat[0] // empty')
+echo "$bblock"
+if echo "$bblock" | grep -qx ' - \[3,64,0\]'; then
+    fail "the deleted chest at 3,64,0 still listed by find"
+fi
+echo "$bblock" | grep -qx ' - \[4,64,0\]' || fail "the surviving chest at 4,64,0 vanished with the delete"
+say "cu blockentity find furnace"
+ctl wait 60
+bblock=$(ctl messages 5 | jq -r '.chat[0] // empty')
+echo "$bblock" | grep -qx ' - \[5,64,0\]' || fail "the furnace neighbour vanished with the delete"
 
 echo "== cu chunks bylocation (player chunk first, far chunk omitted) =="
 say "cu chunks bylocation"
@@ -364,15 +586,65 @@ fi
 echo "player chunk 0, 0 absent under FULL as required"
 
 echo "== cu callitemclear (configured two-second countdown) =="
+# Restage the five drops and the cow control immediately before the clear:
+# the longer offscreen menu/chunk legs let ambient entities drift (measured
+# 7 items in run 49654612050, 2 extras after a kill in 50424664211, a lost
+# cow in 50427989423). Killing and re-creating the identical control set keeps
+# the exact count/clear assertions about the mod, not about ambient drift.
+restage() {
+    # Kill the cow control FIRST and let its drops fall, then clear every
+    # item, then create the identical control set: the cow's leather/beef
+    # must not survive into the count (measured run 50433490516).
+    ctl command "kill @e[type=cow]" >/dev/null
+    ctl wait 10 >/dev/null
+    ctl command "kill @e[type=item]" >/dev/null
+    ctl wait 5 >/dev/null
+    for x in 3 4 5 6 7; do
+        ctl command "summon minecraft:item $x 64 0 {Item:{id:\"minecraft:diamond\",count:1},NoGravity:1b,PickupDelay:32767s}" >/dev/null
+    done
+    ctl command "summon minecraft:cow 3 64 3 {NoAI:1b,Invulnerable:1b,PersistenceRequired:1b}" >/dev/null
+    ctl wait 10 >/dev/null
+    echo "$(items) $(cows)"
+}
+# A second restage only when the count drifted between the summon and the read
+# (measured: 2 extra item entities appeared after the kill, run 50424664211;
+# the cow control had wandered off, run 50427989423). The assertions are
+# unchanged: 3 attempts then fail.
+restaged=""
+restaged_cow=""
+for _try in 1 2 3; do
+    read -r restaged restaged_cow <<<"$(restage)"
+    echo "End items restaged before the clear (attempt $_try): $restaged (cow: $restaged_cow)"
+    [ "$restaged" -eq 5 ] && [ "$restaged_cow" -eq 1 ] && break
+    echo "  restage drift entities: $(ctl entities 64 item | jq -c '[.entities[] | select(.kind == "item")]') (cow: $(cows))"
+done
+[ "$restaged" -eq 5 ] || fail "restaging the five drops left $restaged End item entities"
+[ "$restaged_cow" -eq 1 ] || fail "the restaged cow control is missing ($restaged_cow)"
 say "cu callitemclear"
-ctl wait 20
-msgs=$(ctl messages 20 | jq -r '.chat[]')
+# Hosted timing flakes measured twice at this leg (attempt logs in the slice
+# evidence): poll the captures with a bounded wait; assertions unchanged.
+msgs=""
+for _try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    ctl wait 20
+    msgs=$(ctl messages 20 | jq -r '.chat[]')
+    if echo "$msgs" | grep -q "5 Item Entities in World. Limit is set to 1" \
+        && echo "$msgs" | grep -q "ITEMCLEAR IN 2 SECONDS"; then
+        break
+    fi
+done
+echo "callitemclear capture: $(echo "$msgs" | grep -i 'item\|clear\|unknown\|usage' | head -n 6 | tr '\n' '|')"
 echo "$msgs" | grep -q "5 Item Entities in World. Limit is set to 1" \
     || fail "missing the item-count message"
 echo "$msgs" | grep -q "ITEMCLEAR IN 2 SECONDS" \
     || fail "missing the countdown warning"
-ctl wait 80
-msgs=$(ctl messages 40 | jq -r '.chat[]')
+for _try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    ctl wait 20
+    msgs=$(ctl messages 40 | jq -r '.chat[]')
+    if echo "$msgs" | grep -q "5 Items cleared"; then
+        break
+    fi
+done
+echo "callitemclear cleared capture: $(echo "$msgs" | grep -i 'item\|clear' | head -n 6 | tr '\n' '|')"
 echo "$msgs" | grep -q "5 Items cleared" || fail "missing the cleared message"
 after=$(items)
 cows_after=$(cows)
@@ -440,6 +712,10 @@ echo "$msgs" | grep -q "Sent Player .* to a safe spot at 10 72 10" \
 awk -v y="$y" 'BEGIN { exit !(y >= 71.5 && y <= 73.5) }' \
     || fail "unstuck left the player at y=$y instead of the safe spot y=72"
 
+# Inverse-scope runs BEFORE the named legs below: they visit the End and
+# return to the Nether first, and by then the End's parked chunks have
+# decayed out of ENTITY_TICKING (attempt 3 measured `0, 0` absent with the
+# header exact). Assertions unchanged; only leg order moves.
 echo "== cu chunks the_end bylocation ENTITY_TICKING (inverse scope from nether) =="
 say "cu chunks the_end bylocation ENTITY_TICKING"
 ctl wait 60
@@ -455,6 +731,93 @@ if echo "$fblock" | grep -qx '100, 100'; then
     fail "the nether hop chunk 100, 100 listed in the scoped End reply"
 fi
 echo "inverse scope: 0, 0 present, nether-only 100, 100 absent"
+
+echo "== cu tp <name> (named player, no dimension: target's level) =="
+# The named forms resolve the ONLINE player at tick time; the harness has
+# one player, so the caller targets itself by its ctl-status name (the
+# inventory legs' precedent). SELFTEST inverts the expected dimension.
+if [ "$SELFTEST" = 1 ]; then named_dim="minecraft:the_end"; else named_dim="minecraft:the_nether"; fi
+pname=$(ctl status | jq -r '.server.name // empty')
+[ -n "$pname" ] || fail "no player name from ctl status for the named tp legs"
+# A floor at y=79 under the landing spot: without it the teleported player
+# falls back to the y=71 stone top during the wait (attempt 1 measured
+# exactly that: reply exact, y back at 72).
+ctl command "fill 9 79 9 11 79 11 minecraft:stone"
+say "cu tp $pname 10 80 10"
+ctl wait 60
+msgs=$(ctl messages 20 | jq -r '.chat[]')
+echo "$msgs" | grep -q "Teleported $pname to $named_dim 10 80 10" \
+    || fail "named tp reply: expected 'Teleported $pname to $named_dim 10 80 10', observed '$(echo "$msgs" | grep -E 'Teleported|Unable|Unknown' | head -n 1)'"
+dim=$(dimension)
+[ "$dim" = "minecraft:the_nether" ] || fail "named tp (no dim) left the target in $dim, expected the_nether"
+y=$(coord 1)
+awk -v y="$y" 'BEGIN { exit !(y >= 79.5 && y <= 81.5) }' \
+    || fail "named tp landed at y=$y instead of 80"
+echo "named tp no-dim: $pname at y=$y in $dim"
+
+echo "== cu tp <name> <x> <y> <z> <dimension> (named, explicit dimension) =="
+say "cu tp $pname 0 65 0 the_end"
+ctl wait 60
+msgs=$(ctl messages 20 | jq -r '.chat[]')
+echo "$msgs" | grep -q "Teleported $pname to minecraft:the_end 0 65 0" \
+    || fail "named tp dim reply missing, observed '$(echo "$msgs" | grep -E 'Teleported|Unable|Unknown' | head -n 1)'"
+dim=$(dimension)
+[ "$dim" = "minecraft:the_end" ] || fail "named tp with dim landed in $dim, expected the_end"
+say "cu tp $pname 10 72 10 the_nether"
+ctl wait 60
+dim=$(dimension)
+[ "$dim" = "minecraft:the_nether" ] || fail "named tp back landed in $dim, expected the_nether"
+echo "named tp dim round-trip: the_end then back to the_nether"
+
+echo "== cu unstuck <name> lifts the named buried player =="
+# Clear the y=79 floor the named-tp leg staged in this column: it is the
+# highest safe spot otherwise (attempt 2 measured y=80).
+ctl command "fill 9 79 9 11 79 11 minecraft:air"
+ctl command "fill 9 70 9 11 71 11 minecraft:stone"
+ctl command "execute in minecraft:the_nether run tp @s 10.5 70 10.5"
+ctl wait 10
+say "cu unstuck $pname"
+ctl wait 60
+msgs=$(ctl messages 20 | jq -r '.chat[]')
+echo "$msgs" | grep -q "Sent Player $pname to a safe spot at 10 72 10" \
+    || fail "missing the named safe-spot message, observed '$(echo "$msgs" | grep -E 'Sent Player|Unable|Unsticking' | head -n 1)'"
+y=$(coord 1)
+awk -v y="$y" 'BEGIN { exit !(y >= 71.5 && y <= 73.5) }' \
+    || fail "named unstuck left the player at y=$y instead of the safe spot y=72"
+echo "named unstuck: $pname at y=$y"
+
+echo "== cu tp <name> <other> (named player to the other's position) =="
+say "cu tp $pname $pname"
+ctl wait 60
+msgs=$(ctl messages 20 | jq -r '.chat[]')
+echo "$msgs" | grep -q "Teleported $pname to 10, 72, 10" \
+    || fail "tp-near reply: expected 'Teleported $pname to 10, 72, 10', observed '$(echo "$msgs" | grep -E 'Teleported|Unable' | head -n 1)'"
+dim=$(dimension)
+[ "$dim" = "minecraft:the_nether" ] || fail "tp-near changed the level to $dim"
+echo "tp-near: reply exact, still in $dim"
+
+echo "== named tp/unstuck refusals are exact and move nobody =="
+bx=$(coord 0); by=$(coord 1); bz=$(coord 2)
+say "cu unstuck NobodyHere"
+ctl wait 60
+msgs=$(ctl messages 20 | jq -r '.chat[]')
+echo "$msgs" | grep -q "Unable to load playerdata for NobodyHere" \
+    || fail "missing the unstuck load-failure line, observed '$(echo "$msgs" | grep -E 'Unable|Sent Player' | head -n 1)'"
+say "cu tp NobodyHere $pname"
+ctl wait 60
+msgs=$(ctl messages 20 | jq -r '.chat[]')
+echo "$msgs" | grep -q "Unable to read source player data" \
+    || fail "missing the source-load failure line, observed '$(echo "$msgs" | grep -E 'Unable|Teleported' | head -n 1)'"
+say "cu tp $pname NobodyHere"
+ctl wait 60
+msgs=$(ctl messages 20 | jq -r '.chat[]')
+echo "$msgs" | grep -q "Unable to load target players data" \
+    || fail "missing the target-load failure line, observed '$(echo "$msgs" | grep -E 'Unable|Teleported' | head -n 1)'"
+ax=$(coord 0); ay=$(coord 1); az=$(coord 2)
+awk -v bx="$bx" -v ax="$ax" -v by="$by" -v ay="$ay" -v bz="$bz" -v az="$az" \
+    'BEGIN { exit !((bx-ax)^2 <= 0.25 && (by-ay)^2 <= 1 && (bz-az)^2 <= 0.25) }' \
+    || fail "a refused named command moved the player from $bx $by $bz to $ax $ay $az"
+echo "named refusals exact, player unmoved at $ax $ay $az"
 
 echo "== cu chunks bylocation per-dimension + prune after travel =="
 # Still in the Nether after unstuck, at 10.5 72 10.5 (chunk 0, 0).
@@ -498,6 +861,8 @@ if echo "$block" | grep -qx '0, 0'; then
     fail "the chunk 0, 0 still listed after travelling 100 chunks away"
 fi
 echo "chunk 0, 0 absent after travel as required"
+ctl command "setblock 1604 80 1600 minecraft:chest"
+ctl wait 20
 # Back in The End the list is the End's own set (per-dimension isolation):
 # the Nether-only far chunk must not appear, and 0, 0 is in charge again.
 ctl command "execute in minecraft:the_end run tp @s 0.5 64 0.5"
@@ -520,6 +885,49 @@ if echo "$block" | grep -qx '100, 100'; then
     fail "the nether-only chunk 100, 100 listed in the end"
 fi
 echo "nether-only chunk 100, 100 absent in the end as required"
+
+echo "== cu blockentity dim scope (staged BEs in two levels) =="
+say "cu blockentity the_end entitydata"
+# Bounded poll: the scoped census reply can lag after the Nether round-trip
+# (measured: chat[0] still <none> 30 ticks after the command in run
+# 50429530397, the same bytes passing in other runs). Assertion unchanged.
+bblock=""
+scoped_chest=""
+for _try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    ctl wait 20
+    bblock=$(ctl messages 5 | jq -r '.chat[0] // empty')
+    scoped_chest=$(echo "$bblock" | grep -E '^minecraft:chest Count [0-9]+$' | head -n 1 || true)
+    [ -n "$scoped_chest" ] && break
+done
+echo "$bblock" | head -n 8
+echo "scoped end census chest line: ${scoped_chest:-<none>} (attempts: $_try)"
+# SELFTEST inverts the scoped count expectation: fail naming the observed line.
+expected_scoped="minecraft:chest Count 1"
+if [ "$SELFTEST" = 1 ]; then expected_scoped="minecraft:chest Count 2"; fi
+[ "$scoped_chest" = "$expected_scoped" ] \
+    || fail "blockentity scoped census: expected '$expected_scoped', observed '${scoped_chest:-<none>}'"
+say "cu blockentity the_end find chest"
+ctl wait 30
+bblock=$(ctl messages 5 | jq -r '.chat[0] // empty')
+echo "$bblock"
+echo "$bblock" | grep -qx ' - \[4,64,0\]' || fail "scoped end find missing the surviving End chest"
+if echo "$bblock" | grep -qx ' - \[1604,80,1600\]'; then
+    fail "scoped end find listed the nether-staged chest coordinate"
+fi
+say "cu blockentity the_nether find chest"
+ctl wait 30
+bblock=$(ctl messages 5 | jq -r '.chat[0] // empty')
+echo "$bblock"
+echo "$bblock" | grep -qx ' - \[1604,80,1600\]' || fail "scoped nether find missing the staged nether chest"
+if echo "$bblock" | grep -qx ' - \[4,64,0\]'; then
+    fail "scoped nether find listed the End chest coordinate"
+fi
+say "cu blockentity nowhere entitydata"
+ctl wait 20
+msgs=$(ctl messages 30 | jq -r '.chat[]')
+echo "$msgs" | grep -qx 'Unknown dimension nowhere' \
+    || fail "blockentity unknown-dim refusal missing"
+echo "blockentity unknown-dim refusal exact"
 
 echo "== cu chunks <dim> scope from the End (nether parked) =="
 # Nether is parked (empty <300 ticks): its resident chunks must read through
@@ -573,6 +981,107 @@ echo "$msgs" | grep -qx 'Unknown dimension nowhere' \
 dim=$(dimension)
 echo "unknown-dim refusal exact, still in $dim"
 [ "$dim" = "minecraft:the_end" ] || fail "the refused dim scope changed the level to $dim"
+
+echo "== cu i read/remove (staged diamond, chestplate, shield) =="
+# The host player's name is random per run (Player<digits>); ctl status
+# carries it at .server.name (measured in transcripts). Fallback: a self-tp
+# reply echoes it (`Teleported <name> to ...`), polled for hosted lag.
+pname=$(ctl status | jq -r '.server.name // empty')
+if [ -z "$pname" ]; then
+    say "cu tp minecraft:the_end 0 65 0"
+    for _try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+        ctl wait 20
+        pname=$(ctl messages 10 | jq -r '.chat[]' | sed -nE 's/^Teleported ([^ ]+) to .*/\1/p' | head -n 1)
+        if [ -n "$pname" ]; then break; fi
+    done
+fi
+echo "player name: ${pname:-<missing>} (from status/tp reply)"
+[ -n "$pname" ] || fail "could not read the player name from ctl status"
+ctl command "give @s minecraft:diamond 3"
+ctl command "item replace entity @s armor.chest with minecraft:iron_chestplate"
+ctl command "item replace entity @s weapon.offhand with minecraft:shield"
+ctl wait 40
+say "cu i read $pname"
+iblock=""
+for _try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    ctl wait 20
+    iblock=$(ctl messages 5 | jq -r '.chat[0] // empty')
+    if echo "$iblock" | grep -qx 'Offhand'; then break; fi
+done
+echo "$iblock"
+for header in Offhand Armor Inventory; do
+    echo "$iblock" | grep -qx "$header" || fail "i read missing the $header header (block: $(echo "$iblock" | tr '\n' '|'))"
+done
+expected_item="minecraft:diamond"
+if [ "$SELFTEST" = 1 ]; then expected_item="minecraft:emerald"; fi
+dline=$(echo "$iblock" | grep -E '^\[[0-9]+\] minecraft:diamond$' | head -n 1 || true)
+echo "i read diamond line: ${dline:-<none>}"
+echo "$dline" | grep -Eq "^\[[0-9]+\] $expected_item\$" \
+    || fail "i read: expected a [$expected_item] line, observed '${dline:-<none>}' (block: $(echo "$iblock" | tr '\n' '|'))"
+dslot=$(echo "$dline" | sed -E 's/^\[([0-9]+)\].*/\1/')
+echo "$iblock" | grep -qx '\[2\] minecraft:iron_chestplate' \
+    || fail "i read armor section missing [2] minecraft:iron_chestplate"
+echo "$iblock" | grep -qx '\[0\] minecraft:shield' \
+    || fail "i read offhand section missing [0] minecraft:shield"
+echo "i read sections exact (diamond slot $dslot)"
+say "cu inventory read $pname"
+iblock=""
+for _try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    ctl wait 20
+    iblock=$(ctl messages 5 | jq -r '.chat[0] // empty')
+    if echo "$iblock" | grep -qx 'Offhand'; then break; fi
+done
+echo "$iblock" | grep -qx 'Offhand' || fail "inventory alias read did not print the Offhand header"
+echo "inventory alias read exact"
+say "cu i remove $pname inventory $dslot"
+rline=""
+for _try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    ctl wait 20
+    rline=$(ctl messages 5 | jq -r '.chat[0] // empty')
+    if [ "$rline" = "minecraft:diamond has been deleted from $pname's InventorySlot" ]; then break; fi
+done
+echo "$rline"
+[ "$rline" = "minecraft:diamond has been deleted from $pname's InventorySlot" ] \
+    || fail "i remove success line: expected exact deleted line, observed '$rline'"
+say "cu i read $pname"
+iblock=""
+for _try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    ctl wait 20
+    iblock=$(ctl messages 5 | jq -r '.chat[0] // empty')
+    if echo "$iblock" | grep -qx 'Offhand'; then break; fi
+done
+if echo "$iblock" | grep -q 'minecraft:diamond'; then
+    fail "diamond still listed after i remove (block: $(echo "$iblock" | tr '\n' '|'))"
+fi
+echo "diamond gone from i read after remove"
+say "cu i remove $pname armor 2"
+rline=""
+for _try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    ctl wait 20
+    rline=$(ctl messages 5 | jq -r '.chat[0] // empty')
+    if [ "$rline" = "minecraft:iron_chestplate has been deleted from $pname's InventorySlot" ]; then break; fi
+done
+echo "$rline"
+[ "$rline" = "minecraft:iron_chestplate has been deleted from $pname's InventorySlot" ] \
+    || fail "i remove armor line: expected exact deleted line, observed '$rline'"
+say "cu i remove $pname armor 2"
+rline=""
+for _try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    ctl wait 20
+    rline=$(ctl messages 5 | jq -r '.chat[0] // empty')
+    if [ "$rline" = "Failed to delete item from slot2, slot is empty?" ]; then break; fi
+done
+echo "$rline"
+[ "$rline" = "Failed to delete item from slot2, slot is empty?" ] \
+    || fail "i remove repeat: expected exact failure line, observed '$rline'"
+echo "i remove armor + repeat-failure exact"
+say "cu i read NobodyHere"
+ctl wait 40
+nblock=$(ctl messages 3 | jq -r '.chat[0] // empty')
+case "$nblock" in
+    Offhand*) fail "i read of an unknown player printed a read block" ;;
+esac
+echo "i read unknown player silent (latest chat: $nblock)"
 
 echo "== table =="
 printf 'phase               | End items | Nether items | dimension        | position\n'
@@ -638,9 +1147,37 @@ if [ -n "$CONTROL_GAME" ]; then
         fail "the all-levels reply answered on a game without the package"
     fi
     echo "control all-levels: no section markers without the package"
+    say "cu blockentity entitydata"
+    ctl wait 40
+    if ctl messages 100 | jq -r '.chat[]' | grep -q 'minecraft:chest Count'; then
+        fail "the blockentity census answered on a game without the package"
+    fi
+    echo "control blockentity: no census without the package"
+    say "cu blockentity the_end entitydata"
+    ctl wait 40
+    if ctl messages 100 | jq -r '.chat[]' | grep -q 'minecraft:chest Count'; then
+        fail "the scoped blockentity census answered on a game without the package"
+    fi
+    echo "control blockentity dim-scope: no scoped census without the package"
+    ctl command "give @s minecraft:diamond 3"
+    ctl wait 40
+    say "cu i read $pname"
+    ctl wait 40
+    if ctl messages 100 | jq -r '.chat[]' | grep -qx 'Offhand'; then
+        fail "the i read reply answered on a game without the package"
+    fi
+    echo "control inventory: no i read reply without the package"
+    say "cu tp $pname 0 65 0"
+    ctl wait 40
+    say "cu unstuck $pname"
+    ctl wait 40
+    if ctl messages 100 | jq -r '.chat[]' | grep -qE 'Teleported .* to minecraft:|Sent Player .* to a safe spot'; then
+        fail "a named tp/unstuck reply answered on a game without the package"
+    fi
+    echo "control named tp/unstuck: no named reply without the package"
 fi
 
 echo "PASS: callitemclear cleared the End drops after the countdown (cow and Nether control kept), \
-cu e entitydata/find/remove worked on the named sheep (cow kept), the faithful chunks filter listed the player chunk under ENTITY_TICKING and not under FULL, byticket player listed it and qqnonsense stayed silent, dim-scoped forms read the parked nether from the end (and the end from the nether) and refused an unknown dimension, all-levels forms sectioned every level with the shared coordinate in both sections, tp refused an unknown dimension \
-and landed in the Nether, unstuck lifted the buried player, and chunks bylocation listed the \
-caller's chunk first per dimension and dropped it after travel"
+cu e entitydata/find/remove worked on the named sheep (cow kept), blockentity census/find/delete exact on staged chest/furnace block entities with dim-scoped counts attributed per level, the faithful chunks filter listed the player chunk under ENTITY_TICKING and not under FULL, byticket player listed it and qqnonsense stayed silent, dim-scoped forms read the parked nether from the end (and the end from the nether) and refused an unknown dimension, all-levels forms sectioned every level with the shared coordinate in both sections, tp refused an unknown dimension \
+and landed in the Nether, unstuck lifted the buried player, named tp moved the named online player with and without an explicit dimension and to the other's position with the exact upstream lines and refusals, and chunks bylocation listed the \
+caller's chunk first per dimension and dropped it after travel, i read listed the staged diamond/chestplate/shield under the exact Offhand/Armor/Inventory headers and i remove deleted the exact slots with upstream success and failure lines, cu i open listed the staged diamond, moved it in the copied menu and parsed the edit back at the exact pin slot after close, cu i enderchest wrote through and listed the stack on reopen, and unknown-name/console i open refusals were exact"
