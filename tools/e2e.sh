@@ -58,8 +58,8 @@
 #     position is not loaded", so the player is teleported there first.
 set -euo pipefail
 
-CLONE=/home/adlf/Desktop/all_the_mods_10_rust_rewrite
-PORT=$CLONE/ports/crashutilities
+CLONE=${CLONE:-$PWD}
+PORT=${PORT:-$CLONE}
 # The control binary is shared at the campaign pin; the game is the launcher's build.
 CTL=${CTL:-$CLONE/ports/_shared/bin/horizon-ee172b7/horizon-ctl}
 GAME=${GAME:-}
