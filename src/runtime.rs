@@ -75,6 +75,53 @@ pub enum Action<'a> {
     ChunksByTicketAll {
         tic: &'a str,
     },
+    /// `/cu blockentity entitydata`: per-type census of the caller's level
+    /// (upstream's all-types form, `TileEntityData.java:45-55`).
+    BlockEntityData,
+    /// `/cu blockentity find <res>`: every block entity of one type in the
+    /// caller's level (`FindLoadedTEsCommand.java:36-44`).
+    BlockEntityFind {
+        res: &'a str,
+    },
+    /// `/cu blockentity delete <x> <y> <z>`: remove the block entity at an
+    /// absolute position in the caller's level (`DeleteTECommand.java:22-25`).
+    BlockEntityDelete {
+        pos: [i32; 3],
+    },
+    /// `/cu blockentity <dimension> entitydata`: census of another level
+    /// (`AllLoadedTEsCommand.java:20-23` dim child).
+    BlockEntityDataIn {
+        dimension: &'static str,
+    },
+    /// `/cu blockentity <dimension> find <res>`: per-type listing of another
+    /// level (`FindLoadedTEsCommand.java:30-31` dim child).
+    BlockEntityFindIn {
+        dimension: &'static str,
+        res: &'a str,
+    },
+    /// `/cu i read <name>`: list an online player's inventory slots
+    /// (`InventoryLookCommand.java:18-57`).
+    InventoryRead {
+        name: &'a str,
+    },
+    /// `/cu i remove <name> [<slotType>] <slot>`: delete one inventory slot
+    /// (`RemoveFromInventorySlotCommand.java:30-87`); `slot_type: None` is
+    /// upstream's default `inventory` list.
+    InventoryRemove {
+        name: &'a str,
+        slot_type: Option<&'a str>,
+        slot: i64,
+    },
+    /// `/cu i open <name>`: open the named online player's inventory in a
+    /// chest menu (`InventoryOpenCommand.java:25-86`).
+    InventoryOpen {
+        name: &'a str,
+    },
+    /// `/cu i enderchest <name>`: open the named online player's ender
+    /// chest (`InventoryOpenEnderChestCommand.java:27-88`).
+    InventoryOpenEnder {
+        name: &'a str,
+    },
     /// `callItemClear` (and the lowercase spelling the pin's command tree
     /// accepts as a literal).
     CallItemClear,
@@ -83,7 +130,28 @@ pub enum Action<'a> {
         dimension: &'static str,
         pos: [i32; 3],
     },
+    /// `/cu tp <name> <x> <y> <z> [<dimension>]`: teleport the named ONLINE
+    /// player (`TeleportCommand.java:26-33`). `dimension: None` defaults to
+    /// the target's current level at tick time. A bare first word that is
+    /// neither a known dimension nor an online player keeps the published
+    /// `Unknown dimension <word>` refusal (glue decision); a profile-known
+    /// offline name gets upstream's `Unable to read source player data`.
+    TeleportNamed {
+        name: &'a str,
+        dimension: Option<&'static str>,
+        pos: [i32; 3],
+    },
+    /// `/cu tp <name> <other>`: teleport the named online player to the
+    /// other online player's position (`TeleportCommand.java:31-33,68-83`).
+    TeleportNear {
+        name: &'a str,
+        other: &'a str,
+    },
     Unstuck,
+    /// `/cu unstuck <name>`: move the named ONLINE player to the world spawn.
+    UnstuckNamed {
+        name: &'a str,
+    },
     /// `tp` named a dimension this pin does not have.
     BadDimension(&'a str),
     /// A recognised command with unusable arguments.
@@ -104,6 +172,9 @@ pub const DIMENSIONS: [(&str, &str); 3] = [
 /// Usage line for a malformed `/cu tp`.
 pub const TP_USAGE: &str = "usage: /cu tp <overworld|the_nether|the_end> <x> <y> <z>";
 
+/// Usage line for a malformed `/cu unstuck <name>`.
+pub const UNSTUCK_USAGE: &str = "usage: /cu unstuck [<name>]";
+
 /// Usage line for a malformed `/cu e …`.
 pub const ENTITY_USAGE: &str =
     "usage: /cu e remove <type|hostile> | /cu e entityData <type> | /cu e find <name>";
@@ -113,6 +184,12 @@ pub const CHUNKS_USAGE: &str = "usage: /cu chunks bylocation [<loc>] | /cu chunk
 
 /// How many nearest chunks `/cu chunks bylocation` prints at most.
 pub const CHUNK_LIST_LIMIT: usize = 64;
+
+/// Usage line for a malformed `/cu blockentity …` command.
+pub const BLOCKENTITY_USAGE: &str = "usage: /cu blockentity entitydata | /cu blockentity find <type> | /cu blockentity delete <x> <y> <z>";
+
+/// Usage line for a malformed `/cu i …` command.
+pub const INVENTORY_USAGE: &str = "usage: /cu i read <name> | /cu i remove <name> [<inventory|armor|offhand>] <slot> | /cu i open <name> | /cu i enderchest <name>";
 
 /// The canonical id of a dimension word, with or without `minecraft:`.
 pub fn dimension_id(word: &str) -> Option<&'static str> {
@@ -140,6 +217,12 @@ pub fn parse(line: &str) -> Action<'_> {
     }
     if rest == ["unstuck"] {
         return Action::Unstuck;
+    }
+    if rest.len() == 2 && rest[0] == "unstuck" {
+        return match name_word(rest[1]) {
+            Some(name) => Action::UnstuckNamed { name },
+            None => Action::Usage(UNSTUCK_USAGE),
+        };
     }
     let is_entities = matches!(rest[0], "e" | "entities" | "entity");
     if is_entities {
@@ -239,6 +322,12 @@ pub fn parse(line: &str) -> Action<'_> {
         }
         return Action::Usage(CHUNKS_USAGE);
     }
+    if rest[0] == "blockentity" {
+        return parse_blockentity(rest);
+    }
+    if matches!(rest[0], "i" | "inventory") {
+        return parse_inventory(rest);
+    }
     if rest[0] == "tp" {
         return parse_tp(rest);
     }
@@ -277,37 +366,328 @@ pub fn kind_matches(kind: &str, filter: &str) -> bool {
     bare(kind) == bare(filter)
 }
 
-fn parse_tp<'a>(rest: &[&'a str]) -> Action<'a> {
-    if rest.len() != 5 {
-        return Action::Usage(TP_USAGE);
+fn parse_blockentity<'a>(rest: &[&'a str]) -> Action<'a> {
+    // Scoped forms first: `blockentity <dim> entitydata|find ...` with the
+    // dimension word in second position (upstream's tree shape). An
+    // unrecognised word there is the tp-style refusal.
+    if rest.len() >= 3 && matches!(rest[2], "entitydata" | "entityData" | "find") {
+        let Some(dimension) = dimension_id(rest[1]) else {
+            return Action::BadDimension(rest[1]);
+        };
+        if matches!(rest[2], "entitydata" | "entityData") {
+            return if rest.len() == 3 {
+                Action::BlockEntityDataIn { dimension }
+            } else {
+                Action::Usage(BLOCKENTITY_USAGE)
+            };
+        }
+        if rest.len() == 4 {
+            return match entity_word(rest[3]) {
+                Some(res) => Action::BlockEntityFindIn { dimension, res },
+                None => Action::Usage(BLOCKENTITY_USAGE),
+            };
+        }
+        return Action::Usage(BLOCKENTITY_USAGE);
     }
-    let Some(dimension) = dimension_id(rest[1]) else {
-        return Action::BadDimension(rest[1]);
-    };
+    if rest.len() == 2 && matches!(rest[1], "entitydata" | "entityData") {
+        return Action::BlockEntityData;
+    }
+    if rest.len() == 3 && rest[1] == "find" {
+        return match entity_word(rest[2]) {
+            Some(res) => Action::BlockEntityFind { res },
+            None => Action::Usage(BLOCKENTITY_USAGE),
+        };
+    }
+    if rest.len() == 5 && rest[1] == "delete" {
+        let (Ok(x), Ok(y), Ok(z)) = (
+            rest[2].parse::<i32>(),
+            rest[3].parse::<i32>(),
+            rest[4].parse::<i32>(),
+        ) else {
+            return Action::Usage(BLOCKENTITY_USAGE);
+        };
+        if !(-30_000_000..=30_000_000).contains(&x)
+            || !(-2048..=2048).contains(&y)
+            || !(-30_000_000..=30_000_000).contains(&z)
+        {
+            return Action::Usage(BLOCKENTITY_USAGE);
+        }
+        return Action::BlockEntityDelete { pos: [x, y, z] };
+    }
+    Action::Usage(BLOCKENTITY_USAGE)
+}
+
+fn parse_inventory<'a>(rest: &[&'a str]) -> Action<'a> {
+    // Upstream's tree (`InventoryCommands.java:11-16`): `read`, `remove`,
+    // `open`, `enderchest`.
+    if rest.len() == 3 && rest[1] == "open" {
+        return match name_word(rest[2]) {
+            Some(name) => Action::InventoryOpen { name },
+            None => Action::Usage(INVENTORY_USAGE),
+        };
+    }
+    if rest.len() == 3 && rest[1] == "enderchest" {
+        return match name_word(rest[2]) {
+            Some(name) => Action::InventoryOpenEnder { name },
+            None => Action::Usage(INVENTORY_USAGE),
+        };
+    }
+    if rest.len() == 3 && rest[1] == "read" {
+        return match name_word(rest[2]) {
+            Some(name) => Action::InventoryRead { name },
+            None => Action::Usage(INVENTORY_USAGE),
+        };
+    }
+    if rest.len() == 4 && rest[1] == "remove" {
+        return match (name_word(rest[2]), rest[3].parse::<i64>()) {
+            (Some(name), Ok(slot)) => Action::InventoryRemove {
+                name,
+                slot_type: None,
+                slot,
+            },
+            _ => Action::Usage(INVENTORY_USAGE),
+        };
+    }
+    if rest.len() == 5 && rest[1] == "remove" {
+        return match (name_word(rest[2]), rest[4].parse::<i64>()) {
+            (Some(name), Ok(slot)) => Action::InventoryRemove {
+                name,
+                slot_type: Some(rest[3]),
+                slot,
+            },
+            _ => Action::Usage(INVENTORY_USAGE),
+        };
+    }
+    Action::Usage(INVENTORY_USAGE)
+}
+
+/// The pin slot number for one of upstream's inventory lists
+/// (`InventoryLookCommand.java:31-48`, `RemoveFromInventorySlotCommand.java`):
+/// `inventory` is slots 0..36, `armor` list 0..3 (feet..head) is pin
+/// 36..40, `offhand` list 0 is pin 40. `None` type is `inventory`.
+/// Anything past its list (or an unknown type such as a Curios slot) has
+/// no number.
+pub fn inventory_slot_number(slot_type: Option<&str>, slot: i64) -> Option<u32> {
+    let slot = u32::try_from(slot).ok()?;
+    match slot_type.unwrap_or("inventory") {
+        "inventory" => (slot < 36).then_some(slot),
+        "armor" => (slot < 4).then_some(36 + slot),
+        "offhand" => (slot == 0).then_some(40),
+        _ => None,
+    }
+}
+
+/// The `i read` reply (`InventoryLookCommand.java:31-48`): the `Offhand`,
+/// `Armor` and `Inventory` headers always print, then one `[index] <id>`
+/// line per non-empty stack in that section. Upstream prints the item's
+/// display name on a clickable line; the pin renders the item id as plain
+/// text (recorded deviation).
+pub fn inventory_read_reply(entries: &[(u32, String)]) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    lines.push("Offhand".to_owned());
+    for (slot, id) in entries.iter().filter(|(slot, _)| *slot == 40) {
+        let _ = slot;
+        lines.push(format!("[0] {id}"));
+    }
+    lines.push("Armor".to_owned());
+    for (slot, id) in entries.iter().filter(|(slot, _)| (36..40).contains(slot)) {
+        lines.push(format!("[{}] {id}", slot - 36));
+    }
+    lines.push("Inventory".to_owned());
+    for (slot, id) in entries.iter().filter(|(slot, _)| *slot < 36) {
+        lines.push(format!("[{slot}] {id}"));
+    }
+    lines.join("\n")
+}
+
+/// The successful `i remove` line (`RemoveFromInventorySlotCommand.java:80`:
+/// the display name copy plus this suffix; the port prints the item id).
+pub fn inventory_removed_message(id: &str, name: &str) -> String {
+    format!("{id} has been deleted from {name}'s InventorySlot")
+}
+
+/// The failed `i remove` line, upstream's exact text including its missing
+/// space (`RemoveFromInventorySlotCommand.java:82`).
+pub fn inventory_remove_failed_message(slot: i64) -> String {
+    format!("Failed to delete item from slot{slot}, slot is empty?")
+}
+
+/// The `i open` refusal for a name no profile knows
+/// (`InventoryOpenCommand.java:34-48`: upstream's `Cannot find Player`).
+pub fn cannot_find_player_message() -> &'static str {
+    "Cannot find Player"
+}
+
+/// The `i open` refusal for a known profile whose saved data cannot be
+/// loaded here (`InventoryOpenCommand.java:34-48`).
+pub fn cannot_load_player_message() -> &'static str {
+    "Cannot load playerData"
+}
+
+/// The `i open` refusal when the command source is not a player
+/// (`InventoryOpenCommand.java:29-32`).
+pub fn open_player_only_message() -> &'static str {
+    "You need to be a player to use this command, consider using \"cu inventory read\" instead"
+}
+
+/// Rows of the chest used to show another player's container: upstream's
+/// `GENERIC_9x4` over the main inventory and `GENERIC_9x3` over the ender
+/// chest (`InventoryOpenCommand.java:63-82`,
+/// `InventoryOpenEnderChestCommand.java:60-82`).
+pub fn open_menu_rows(ender: bool) -> u8 {
+    if ender { 3 } else { 4 }
+}
+
+/// Slots the shown chest carries: the 36 main-inventory slots, or the 27
+/// ender-chest slots.
+pub fn open_menu_slot_count(ender: bool) -> usize {
+    usize::from(open_menu_rows(ender)) * 9
+}
+
+/// The write-through diff for one copied menu slot set: indexes whose item
+/// id changed between the snapshot taken at open and the menu's current
+/// contents, in order, `None` = emptied. The glue also writes count-only
+/// changes (same id, different count) itself; this rule names the
+/// id-level changes.
+pub fn menu_sync_writes<'a>(
+    before: &[Option<&'a str>],
+    after: &[Option<&'a str>],
+) -> Vec<(usize, Option<&'a str>)> {
+    before
+        .iter()
+        .zip(after.iter())
+        .enumerate()
+        .filter(|(_, (a, b))| a != b)
+        .map(|(index, (_, after))| (index, *after))
+        .collect()
+}
+
+/// The block-entity box covering one chunk (maxima exclusive), for
+/// `LevelRef::block_entities` (one chunk stays far under its 64-chunk cap).
+pub fn chunk_box(chunk: [i32; 2], min_y: i32, height: i32) -> ([i32; 3], [i32; 3]) {
+    (
+        [chunk[0] * 16, min_y, chunk[1] * 16],
+        [chunk[0] * 16 + 16, min_y + height, chunk[1] * 16 + 16],
+    )
+}
+
+/// Per-type counts over one snapshot, ascending by count then id, non-empty
+/// types only (`TileEntityData.java:47` order; upstream's HashMap order is
+/// unspecified beyond ascending count).
+pub fn be_census(bes: &[([i32; 3], &str)]) -> Vec<(String, usize)> {
+    let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for (_, id) in bes {
+        *counts.entry(id).or_default() += 1;
+    }
+    let mut groups: Vec<(String, usize)> = counts
+        .into_iter()
+        .map(|(id, n)| (id.to_owned(), n))
+        .collect();
+    groups.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    groups
+}
+
+/// The `entitydata` reply (`<id> Count <n>` lines, upstream
+/// `CommandUtils.java:62-70` minus its dead ticking suffix), or `None` when
+/// the census is empty (upstream prints nothing then).
+pub fn be_census_reply(groups: &[(String, usize)]) -> Option<String> {
+    if groups.is_empty() {
+        return None;
+    }
+    Some(
+        groups
+            .iter()
+            .map(|(id, n)| format!("{id} Count {n}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
+/// The `find` reply: one ` - [x,y,z]` line per matching block entity
+/// (upstream `CommandUtils.java:49-60` text form), or `None` on no match
+/// (upstream dereferences null there; the port stays silent).
+pub fn be_find_reply(bes: &[([i32; 3], &str)], res: &str) -> Option<String> {
+    let lines: Vec<String> = bes
+        .iter()
+        .filter(|(_, id)| kind_matches(id, res))
+        .map(|(pos, _)| format!(" - [{},{},{}]", pos[0], pos[1], pos[2]))
+        .collect();
+    if lines.is_empty() {
+        None
+    } else {
+        Some(lines.join("\n"))
+    }
+}
+
+/// The `<x> <y> <z>` block position in words 2..5, within vanilla's world
+/// border and height limits (a teleport no level can hold is refused).
+fn tp_position(rest: &[&str]) -> Option<[i32; 3]> {
     let (Ok(x), Ok(y), Ok(z)) = (
         rest[2].parse::<i32>(),
         rest[3].parse::<i32>(),
         rest[4].parse::<i32>(),
     ) else {
-        return Action::Usage(TP_USAGE);
+        return None;
     };
-    // Vanilla's world border and height limits: refuse a teleport no level can
-    // hold instead of queueing a command that cannot run.
     if !(-30_000_000..=30_000_000).contains(&x)
         || !(-2048..=2048).contains(&y)
         || !(-30_000_000..=30_000_000).contains(&z)
     {
-        return Action::Usage(TP_USAGE);
+        return None;
     }
-    Action::Teleport {
-        dimension,
-        pos: [x, y, z],
+    Some([x, y, z])
+}
+
+fn parse_tp<'a>(rest: &[&'a str]) -> Action<'a> {
+    // `tp <name> <other>` (upstream's sibling `otherPlayer` argument).
+    if rest.len() == 3 {
+        return match (name_word(rest[1]), name_word(rest[2])) {
+            (Some(name), Some(other)) => Action::TeleportNear { name, other },
+            _ => Action::Usage(TP_USAGE),
+        };
     }
+    if rest.len() == 5 {
+        // The published self form wins for a known dimension word.
+        if let Some(dimension) = dimension_id(rest[1]) {
+            return match tp_position(rest) {
+                Some(pos) => Action::Teleport { dimension, pos },
+                None => Action::Usage(TP_USAGE),
+            };
+        }
+        // A namespaced word cannot be a player name: the dimension refusal.
+        if rest[1].contains(':') {
+            return Action::BadDimension(rest[1]);
+        }
+        // A bare word is the named-player candidate; the tick-time lookup
+        // decides online / offline-known / unknown-dimension.
+        return match (name_word(rest[1]), tp_position(rest)) {
+            (Some(name), Some(pos)) => Action::TeleportNamed {
+                name,
+                dimension: None,
+                pos,
+            },
+            _ => Action::Usage(TP_USAGE),
+        };
+    }
+    if rest.len() == 6 {
+        let Some(dimension) = dimension_id(rest[5]) else {
+            return Action::BadDimension(rest[5]);
+        };
+        return match (name_word(rest[1]), tp_position(rest)) {
+            (Some(name), Some(pos)) => Action::TeleportNamed {
+                name,
+                dimension: Some(dimension),
+                pos,
+            },
+            _ => Action::Usage(TP_USAGE),
+        };
+    }
+    Action::Usage(TP_USAGE)
 }
 
 /// Help lines for the commands this slice actually implements (upstream's own
 /// list is stale and advertises commands that are not ported).
-pub const HELP: [&str; 14] = [
+pub const HELP: [&str; 23] = [
     "Crash Utilities:",
     "  /cu e remove items - remove every item entity in your level",
     "  /cu e remove <type|hostile> - remove every entity of that kind",
@@ -317,9 +697,18 @@ pub const HELP: [&str; 14] = [
     "  /cu chunks byticket <tic> - list loaded chunks carrying that ticket type",
     "  /cu chunks <dimension> bylocation|byticket - same, in that dimension",
     "  /cu chunks all bylocation [<loc>]|byticket <tic> - same, in every dimension",
+    "  /cu blockentity [<dimension>] entitydata|find <type> - list block entities, there or here",
+    "  /cu blockentity delete <x> <y> <z> - remove the block entity there",
+    "  /cu i read <name> - list a player's offhand, armor and inventory slots",
+    "  /cu i remove <name> [<inventory|armor|offhand>] <slot> - delete that slot's item",
+    "  /cu i open <name> - open a player's inventory in a chest menu",
+    "  /cu i enderchest <name> - open a player's ender chest in a chest menu",
     "  /cu callItemClear - count items and clear them after the configured countdown",
     "  /cu tp <overworld|the_nether|the_end> <x> <y> <z> - teleport yourself",
-    "  /cu unstuck - move yourself to the highest safe spot in your column",
+    "  /cu tp <name> <x> <y> <z> [<dimension>] - teleport that online player",
+    "  /cu tp <name> <other> - teleport that online player to the other's position",
+    "  /cu unstuck - move yourself to the world spawn",
+    "  /cu unstuck <name> - move that online player to the world spawn",
     "  /cu help - this message",
     "  (aliases: /crashutilities, /cu entities, /cu entity)",
 ];
@@ -801,6 +1190,30 @@ pub fn teleport_failed_message(name: &str) -> String {
     format!("Unable to teleport {name}")
 }
 
+/// Upstream's `tp <player> <otherPlayer>` success line
+/// (`TeleportCommand.java:113`, `BlockPos.toString()` shape).
+pub fn teleported_to_message(name: &str, pos: [i32; 3]) -> String {
+    format!("Teleported {name} to {}, {}, {}", pos[0], pos[1], pos[2])
+}
+
+/// Upstream's failure when the teleport TARGET cannot be loaded
+/// (`TeleportCommand.java:98`).
+pub fn unable_read_source_message() -> &'static str {
+    "Unable to read source player data"
+}
+
+/// Upstream's failure when the OTHER player cannot be loaded
+/// (`TeleportCommand.java:77`).
+pub fn unable_load_target_message() -> &'static str {
+    "Unable to load target players data"
+}
+
+/// Upstream's failure when a named unstuck target cannot be loaded
+/// (`UnstuckCommand.java:50-52`).
+pub fn unable_load_playerdata_message(name: &str) -> String {
+    format!("Unable to load playerdata for {name}")
+}
+
 pub fn unknown_dimension_message(word: &str) -> String {
     format!("Unknown dimension {word}")
 }
@@ -810,6 +1223,22 @@ pub fn unstuck_message(name: &str, pos: [i32; 3]) -> String {
         "Sent Player {name} to a safe spot at {} {} {}",
         pos[0], pos[1], pos[2]
     )
+}
+
+/// The world-spawn landing for a block position: the block centred in its
+/// column with the player's feet on the spawn's own y (the same centring the
+/// safe-spot teleport used). `LevelRef::respawn_data` is the source.
+pub fn spawn_destination(pos: [i32; 3]) -> [f64; 3] {
+    [
+        f64::from(pos[0]) + 0.5,
+        f64::from(pos[1]),
+        f64::from(pos[2]) + 0.5,
+    ]
+}
+
+/// Upstream's spawn-unstuck report (`UnstuckCommand`: `Sent Player <name> to Spawn`).
+pub fn spawned_message(name: &str) -> String {
+    format!("Sent Player {name} to Spawn")
 }
 
 pub fn no_safe_spot_message(name: &str) -> String {
@@ -1064,14 +1493,109 @@ mod tests {
 
     #[test]
     fn tp_reports_an_unknown_dimension() {
-        assert_eq!(
-            parse("cu tp nowhere 0 70 0"),
-            Action::BadDimension("nowhere")
-        );
+        // A namespaced word cannot be a player name, so it stays the
+        // dimension refusal. A BARE unknown word parses as the named-player
+        // candidate (see tp_named_parses...): the tick-time lookup decides
+        // between the online player, the offline refusal and this same line.
         assert_eq!(
             parse("cu tp minecraft:nowhere 0 70 0"),
             Action::BadDimension("minecraft:nowhere")
         );
+        assert_eq!(
+            parse("cu tp Alex 0 70 0 minecraft:nowhere"),
+            Action::BadDimension("minecraft:nowhere")
+        );
+    }
+
+    #[test]
+    fn tp_named_parses_the_player_forms() {
+        // Upstream tree (`TeleportCommand.java:23-33`): `tp <player> <pos>
+        // [dim]` and `tp <player> <otherPlayer>`. A known dimension word in
+        // first position keeps the published self form (existing test above).
+        assert_eq!(
+            parse("cu tp Alex 0 70 0"),
+            Action::TeleportNamed {
+                name: "Alex",
+                dimension: None,
+                pos: [0, 70, 0],
+            }
+        );
+        assert_eq!(
+            parse("crashutilities tp Alex -3 64 12 the_end"),
+            Action::TeleportNamed {
+                name: "Alex",
+                dimension: Some("minecraft:the_end"),
+                pos: [-3, 64, 12],
+            }
+        );
+        assert_eq!(
+            parse("cu tp Alex Steve"),
+            Action::TeleportNear {
+                name: "Alex",
+                other: "Steve",
+            }
+        );
+        assert_eq!(
+            parse("cu tp nowhere 0 70 0"),
+            Action::TeleportNamed {
+                name: "nowhere",
+                dimension: None,
+                pos: [0, 70, 0],
+            }
+        );
+    }
+
+    #[test]
+    fn tp_named_rejects_bad_arguments() {
+        for line in [
+            "cu tp Alex",
+            "cu tp Alex 0 70",
+            "cu tp Alex x 70 0",
+            "cu tp Alex 0 70 0.5",
+            "cu tp Alex 40000000 70 0",
+            "cu tp Alex Steve extra",
+        ] {
+            assert!(matches!(parse(line), Action::Usage(TP_USAGE)), "{line}");
+        }
+        assert_eq!(
+            parse("cu tp minecraft:Alex 0 70 0"),
+            Action::BadDimension("minecraft:Alex")
+        );
+    }
+
+    #[test]
+    fn unstuck_named_parses() {
+        assert_eq!(
+            parse("cu unstuck Alex"),
+            Action::UnstuckNamed { name: "Alex" }
+        );
+        assert_eq!(
+            parse("crashutilities unstuck Alex"),
+            Action::UnstuckNamed { name: "Alex" }
+        );
+        assert_eq!(parse("cu unstuck"), Action::Unstuck);
+    }
+
+    #[test]
+    fn named_teleport_and_unstuck_lines_are_upstream_exact() {
+        assert_eq!(
+            teleported_to_message("Alex", [3, 64, -2]),
+            "Teleported Alex to 3, 64, -2"
+        );
+        assert_eq!(
+            unable_read_source_message(),
+            "Unable to read source player data"
+        );
+        assert_eq!(
+            unable_load_target_message(),
+            "Unable to load target players data"
+        );
+        assert_eq!(
+            unable_load_playerdata_message("Alex"),
+            "Unable to load playerdata for Alex"
+        );
+        assert!(HELP.iter().any(|line| line.contains("/cu tp <name>")));
+        assert!(HELP.iter().any(|line| line.contains("/cu unstuck <name>")));
     }
 
     #[test]
@@ -1080,7 +1604,6 @@ mod tests {
             "cu tp",
             "cu tp the_nether",
             "cu tp the_nether 0 70",
-            "cu tp the_nether 0 70 0 9",
             "cu tp the_nether x 70 0",
             "cu tp the_nether 0 70 0.5",
             "cu tp the_nether 40000000 70 0",
@@ -1191,6 +1714,17 @@ mod tests {
             "Sent Player Alex to a safe spot at 0 64 0"
         );
         assert_eq!(unsticking_message("Alex"), "Unsticking Alex");
+    }
+
+    #[test]
+    fn spawn_unstuck_lines_are_upstream_exact() {
+        assert_eq!(spawned_message("Alex"), "Sent Player Alex to Spawn");
+    }
+
+    #[test]
+    fn spawn_destination_centres_the_spawn_block() {
+        assert_eq!(spawn_destination([20, 70, 20]), [20.5, 70.0, 20.5]);
+        assert_eq!(spawn_destination([-3, 64, 5]), [-2.5, 64.0, 5.5]);
     }
 
     #[test]
@@ -1486,6 +2020,125 @@ mod tests {
     }
 
     #[test]
+    fn blockentity_forms_parse() {
+        assert_eq!(parse("cu blockentity entitydata"), Action::BlockEntityData);
+        assert_eq!(parse("cu blockentity entityData"), Action::BlockEntityData);
+        assert_eq!(
+            parse("cu blockentity find chest"),
+            Action::BlockEntityFind { res: "chest" }
+        );
+        assert_eq!(
+            parse("cu blockentity find minecraft:furnace"),
+            Action::BlockEntityFind {
+                res: "minecraft:furnace"
+            }
+        );
+        assert_eq!(
+            parse("cu blockentity delete 10 64 -3"),
+            Action::BlockEntityDelete { pos: [10, 64, -3] }
+        );
+        assert_eq!(
+            parse("cu blockentity find"),
+            Action::Usage(BLOCKENTITY_USAGE)
+        );
+        assert_eq!(
+            parse("cu blockentity delete 1 2"),
+            Action::Usage(BLOCKENTITY_USAGE)
+        );
+        assert_eq!(
+            parse("cu blockentity delete 1 x 3"),
+            Action::Usage(BLOCKENTITY_USAGE)
+        );
+        assert_eq!(
+            parse("cu blockentity delete 30000001 64 0"),
+            Action::Usage(BLOCKENTITY_USAGE)
+        );
+        assert_eq!(
+            parse("cu blockentity bogus"),
+            Action::Usage(BLOCKENTITY_USAGE)
+        );
+    }
+
+    #[test]
+    fn block_entity_chunk_box_and_census_are_exact() {
+        assert_eq!(chunk_box([0, 0], -64, 384), ([0, -64, 0], [16, 320, 16]));
+        assert_eq!(chunk_box([-1, 2], 0, 128), ([-16, 0, 32], [0, 128, 48]));
+        let bes: &[([i32; 3], &str)] = &[
+            ([0, 64, 0], "minecraft:chest"),
+            ([1, 64, 0], "minecraft:furnace"),
+            ([2, 64, 0], "minecraft:chest"),
+        ];
+        assert_eq!(
+            be_census(bes),
+            vec![
+                ("minecraft:furnace".to_owned(), 1),
+                ("minecraft:chest".to_owned(), 2),
+            ]
+        );
+        assert_eq!(
+            be_census_reply(&be_census(bes)),
+            Some("minecraft:furnace Count 1\nminecraft:chest Count 2".to_owned())
+        );
+        assert_eq!(be_census_reply(&[]), None);
+    }
+
+    #[test]
+    fn block_entity_find_reply_filters_and_formats() {
+        let bes: &[([i32; 3], &str)] = &[
+            ([0, 64, 0], "minecraft:chest"),
+            ([1, 64, 0], "minecraft:furnace"),
+            ([2, 64, 0], "minecraft:chest"),
+        ];
+        assert_eq!(
+            be_find_reply(bes, "chest"),
+            Some(" - [0,64,0]\n - [2,64,0]".to_owned())
+        );
+        assert_eq!(
+            be_find_reply(bes, "minecraft:furnace"),
+            Some(" - [1,64,0]".to_owned())
+        );
+        assert_eq!(be_find_reply(bes, "sign"), None);
+    }
+
+    #[test]
+    fn blockentity_dim_scoped_forms_parse() {
+        assert_eq!(
+            parse("cu blockentity the_nether entitydata"),
+            Action::BlockEntityDataIn {
+                dimension: "minecraft:the_nether"
+            }
+        );
+        assert_eq!(
+            parse("cu blockentity minecraft:the_end find chest"),
+            Action::BlockEntityFindIn {
+                dimension: "minecraft:the_end",
+                res: "chest"
+            }
+        );
+        assert_eq!(
+            parse("cu blockentity nowhere entitydata"),
+            Action::BadDimension("nowhere")
+        );
+        assert_eq!(
+            parse("cu blockentity nowhere find chest"),
+            Action::BadDimension("nowhere")
+        );
+        assert_eq!(
+            parse("cu blockentity the_nether find"),
+            Action::Usage(BLOCKENTITY_USAGE)
+        );
+        assert_eq!(
+            parse("cu blockentity the_nether entitydata extra"),
+            Action::Usage(BLOCKENTITY_USAGE)
+        );
+        // Delete has no dim form upstream: a dim word there is a usage error.
+        assert_eq!(
+            parse("cu blockentity the_nether delete 1 64 1"),
+            Action::Usage(BLOCKENTITY_USAGE)
+        );
+    }
+
+    #[test]
     fn a_loaded_chunk_is_tracked_once_and_pruned_on_unload() {
         let mut table = ChunkTable::new();
         table.mark_loaded("minecraft:the_end", [0, 0]);
@@ -1573,5 +2226,140 @@ mod tests {
             HELP.iter()
                 .any(|line| line.contains("/cu chunks bylocation"))
         );
+    }
+
+    #[test]
+    fn inventory_commands_parse() {
+        assert_eq!(
+            parse("cu i read Steve"),
+            Action::InventoryRead { name: "Steve" }
+        );
+        assert_eq!(
+            parse("crashutilities inventory read Steve"),
+            Action::InventoryRead { name: "Steve" }
+        );
+        assert_eq!(
+            parse("cu i remove Steve 5"),
+            Action::InventoryRemove {
+                name: "Steve",
+                slot_type: None,
+                slot: 5
+            }
+        );
+        assert_eq!(
+            parse("cu i remove Steve armor 2"),
+            Action::InventoryRemove {
+                name: "Steve",
+                slot_type: Some("armor"),
+                slot: 2
+            }
+        );
+        assert_eq!(
+            parse("cu inventory remove Steve offhand 0"),
+            Action::InventoryRemove {
+                name: "Steve",
+                slot_type: Some("offhand"),
+                slot: 0
+            }
+        );
+        assert_eq!(
+            parse("cu i remove Steve -1"),
+            Action::InventoryRemove {
+                name: "Steve",
+                slot_type: None,
+                slot: -1
+            }
+        );
+        assert_eq!(parse("cu i read"), Action::Usage(INVENTORY_USAGE));
+        assert_eq!(parse("cu i remove Steve"), Action::Usage(INVENTORY_USAGE));
+        assert_eq!(
+            parse("cu i remove Steve bogus"),
+            Action::Usage(INVENTORY_USAGE)
+        );
+        assert_eq!(
+            parse("cu i open Steve"),
+            Action::InventoryOpen { name: "Steve" }
+        );
+        assert_eq!(
+            parse("cu inventory enderchest Steve"),
+            Action::InventoryOpenEnder { name: "Steve" }
+        );
+        assert_eq!(parse("cu i open"), Action::Usage(INVENTORY_USAGE));
+    }
+
+    #[test]
+    fn inventory_slot_numbers_map_upstream_lists_to_pin_numbers() {
+        // `inventory` is the 36 main slots; no type defaults to it.
+        assert_eq!(inventory_slot_number(None, 0), Some(0));
+        assert_eq!(inventory_slot_number(Some("inventory"), 35), Some(35));
+        assert_eq!(inventory_slot_number(Some("inventory"), 36), None);
+        assert_eq!(inventory_slot_number(None, -1), None);
+        // `armor` list 0..3 is feet..head = pin 36..39.
+        assert_eq!(inventory_slot_number(Some("armor"), 0), Some(36));
+        assert_eq!(inventory_slot_number(Some("armor"), 2), Some(38));
+        assert_eq!(inventory_slot_number(Some("armor"), 3), Some(39));
+        assert_eq!(inventory_slot_number(Some("armor"), 4), None);
+        // `offhand` has the one slot 0 = pin 40.
+        assert_eq!(inventory_slot_number(Some("offhand"), 0), Some(40));
+        assert_eq!(inventory_slot_number(Some("offhand"), 1), None);
+        assert_eq!(inventory_slot_number(Some("curios"), 0), None);
+    }
+
+    #[test]
+    fn inventory_read_reply_sections_are_exact() {
+        let entries = vec![
+            (0u32, "minecraft:diamond".to_owned()),
+            (38, "minecraft:iron_chestplate".to_owned()),
+            (40, "minecraft:shield".to_owned()),
+        ];
+        assert_eq!(
+            inventory_read_reply(&entries),
+            "Offhand\n[0] minecraft:shield\nArmor\n[2] minecraft:iron_chestplate\nInventory\n[0] minecraft:diamond"
+        );
+        // Upstream prints every header even with nothing in the slots.
+        assert_eq!(inventory_read_reply(&[]), "Offhand\nArmor\nInventory");
+    }
+
+    #[test]
+    fn inventory_open_rules_are_upstream_exact() {
+        assert_eq!(cannot_find_player_message(), "Cannot find Player");
+        assert_eq!(cannot_load_player_message(), "Cannot load playerData");
+        assert_eq!(
+            open_player_only_message(),
+            "You need to be a player to use this command, consider using \"cu inventory read\" instead"
+        );
+        // Menu index -> pin slot for the two container kinds (main 36, ender 27).
+        assert_eq!(open_menu_rows(false), 4);
+        assert_eq!(open_menu_rows(true), 3);
+        assert_eq!(open_menu_slot_count(false), 36);
+        assert_eq!(open_menu_slot_count(true), 27);
+        // Sync diff: only changed indexes, in order, None = emptied.
+        let before: Vec<Option<&str>> =
+            vec![Some("minecraft:diamond"), None, Some("minecraft:stone")];
+        let after: Vec<Option<&str>> =
+            vec![None, Some("minecraft:shield"), Some("minecraft:stone")];
+        assert_eq!(
+            menu_sync_writes(&before, &after),
+            vec![(0, None), (1, Some("minecraft:shield"))]
+        );
+        assert!(menu_sync_writes(&before, &before).is_empty());
+        assert!(HELP.iter().any(|line| line.contains("/cu i open <name>")));
+        assert!(
+            HELP.iter()
+                .any(|line| line.contains("/cu i enderchest <name>"))
+        );
+    }
+
+    #[test]
+    fn inventory_remove_messages_are_upstream_exact() {
+        assert_eq!(
+            inventory_removed_message("minecraft:diamond", "Steve"),
+            "minecraft:diamond has been deleted from Steve's InventorySlot"
+        );
+        assert_eq!(
+            inventory_remove_failed_message(5),
+            "Failed to delete item from slot5, slot is empty?"
+        );
+        assert!(HELP.iter().any(|line| line.contains("/cu i read <name>")));
     }
 }
